@@ -24,11 +24,22 @@ fn terminal(status: &str) -> bool {
 }
 
 /// SQL 里排除终态的唯一写法，避免状态字面量散落各处。
+/// 活跃条件：既不是终态，租约也没有过期。
+///
+/// 只看「不是 done/cancelled」会把崩溃残留的 `leased` 任务永久算作活跃：
+/// 那条任务的租约早已过期、没有任何执行者持有它，但它会一直占住
+/// `source + locator` 的去重键，使该信源后续所有下达都被跳过——
+/// 表现为「下达返回成功、任务参数被丢弃、补齐结论永远为空」。
+/// 方案第 01 节要求崩溃残留的未完成占位在超时后允许同一键接管。
 fn push_active(sql: &mut Sql) {
     sql.push(" AND status NOT IN (");
     sql.text(STATUS_DONE.to_string());
     sql.push(", ");
     sql.text(STATUS_CANCELLED.to_string());
+    sql.push(") AND NOT (status = ");
+    sql.text(STATUS_LEASED.to_string());
+    sql.push(" AND lease_until IS NOT NULL AND lease_until <= ");
+    sql.text(Timestamp::now().to_string());
     sql.push(")");
 }
 

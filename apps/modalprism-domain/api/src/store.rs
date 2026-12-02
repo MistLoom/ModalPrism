@@ -127,11 +127,13 @@ impl Store {
             "CREATE INDEX IF NOT EXISTS records_stream ON records(stream, seq DESC)",
             "CREATE INDEX IF NOT EXISTS records_filter ON records(stream, level, kind, at DESC)",
             "CREATE TABLE IF NOT EXISTS idempotency (
-                key TEXT PRIMARY KEY,
+                scope TEXT NOT NULL,
+                key TEXT NOT NULL,
                 fingerprint TEXT NOT NULL,
                 status INTEGER NOT NULL,
                 body TEXT NOT NULL,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (scope, key)
             )",
             "CREATE TABLE IF NOT EXISTS previews (
                 id TEXT PRIMARY KEY,
@@ -148,6 +150,43 @@ impl Store {
                 .execute(&self.pool)
                 .await
                 .map_err(|error| ApiError::internal(format!("初始化控制面表失败: {error}")))?;
+        }
+        self.migrate_idempotency_scope().await
+    }
+
+    /// 幂等表从「全局单键」改成「按作用域分键」。
+    ///
+    /// `CREATE TABLE IF NOT EXISTS` 不会改动已存在的表，旧数据目录上会保留没有
+    /// `scope` 列的结构，之后每条写请求都会失败。幂等记录只覆盖「重放同一次写请求」
+    /// 的窗口，可以整体丢弃：检测到旧结构就重建，不让一次模式变更把服务挡在门外。
+    async fn migrate_idempotency_scope(&self) -> Result<(), ApiError> {
+        let columns: Vec<String> = sqlx::query("PRAGMA table_info(idempotency)")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|error| ApiError::internal(format!("读取幂等表结构失败: {error}")))?
+            .iter()
+            .filter_map(|row| row.try_get::<String, _>("name").ok())
+            .collect();
+        if columns.iter().any(|name| name == "scope") {
+            return Ok(());
+        }
+        tracing::warn!(columns = ?columns, "幂等表为旧结构，按作用域重建");
+        for statement in [
+            "DROP TABLE IF EXISTS idempotency",
+            "CREATE TABLE idempotency (
+                scope TEXT NOT NULL,
+                key TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                status INTEGER NOT NULL,
+                body TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (scope, key)
+            )",
+        ] {
+            sqlx::query(statement)
+                .execute(&self.pool)
+                .await
+                .map_err(|error| ApiError::internal(format!("重建幂等表失败: {error}")))?;
         }
         Ok(())
     }
@@ -652,16 +691,23 @@ impl Store {
         Ok(result.rows_affected())
     }
 
+    /// 取出某个幂等键的首次结果。
+    ///
+    /// `scope` 限定键的作用域：同一次调用在不同项目下是两次写入，键不能互相覆盖。
     pub async fn idempotent(
         &self,
+        scope: &str,
         key: &str,
         fingerprint: &str,
     ) -> Result<Option<(u16, Value)>, ApiError> {
-        let row = sqlx::query("SELECT fingerprint, status, body FROM idempotency WHERE key = ?")
-            .bind(key)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(db)?;
+        let row = sqlx::query(
+            "SELECT fingerprint, status, body FROM idempotency WHERE scope = ? AND key = ?",
+        )
+        .bind(scope)
+        .bind(key)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
         let Some(row) = row else { return Ok(None) };
         let stored: String = row.try_get("fingerprint").unwrap_or_default();
         if stored != fingerprint {
@@ -674,13 +720,32 @@ impl Store {
     }
 
     /// 先占位再执行，避免同一幂等键的并发请求同时穿透。
-    pub async fn reserve_idempotent(&self, key: &str, fingerprint: &str) -> Result<bool, ApiError> {
+    ///
+    /// 占位行带时间：进程在占位后崩溃会留下 `status = 0` 的行，若永久按「正在处理」
+    /// 拒绝，同一个键就再也不能用了。`stale_before` 之前的未完成占位视为已失效，
+    /// 允许新请求接管——比永久卡死更接近实际：那次执行已经没有进程在推进。
+    pub async fn reserve_idempotent(
+        &self,
+        scope: &str,
+        key: &str,
+        fingerprint: &str,
+        stale_before: &str,
+    ) -> Result<bool, ApiError> {
         let result = sqlx::query(
-            "INSERT INTO idempotency(key, fingerprint, status, body, created_at) VALUES (?, ?, 0, '', ?) ON CONFLICT(key) DO NOTHING",
+            "INSERT INTO idempotency(scope, key, fingerprint, status, body, created_at)
+             VALUES (?, ?, ?, 0, '', ?)
+             ON CONFLICT(scope, key) DO UPDATE SET
+               fingerprint = excluded.fingerprint,
+               status = 0,
+               body = '',
+               created_at = excluded.created_at
+             WHERE idempotency.status = 0 AND idempotency.created_at < ?",
         )
+        .bind(scope)
         .bind(key)
         .bind(fingerprint)
         .bind(crate::now())
+        .bind(stale_before)
         .execute(&self.pool)
         .await
         .map_err(db)?;
@@ -688,8 +753,9 @@ impl Store {
     }
 
     /// 执行失败时撤销占位，允许客户端用同一键重试。
-    pub async fn forget_idempotent(&self, key: &str) -> Result<(), ApiError> {
-        sqlx::query("DELETE FROM idempotency WHERE key = ? AND status = 0")
+    pub async fn forget_idempotent(&self, scope: &str, key: &str) -> Result<(), ApiError> {
+        sqlx::query("DELETE FROM idempotency WHERE scope = ? AND key = ? AND status = 0")
+            .bind(scope)
             .bind(key)
             .execute(&self.pool)
             .await
@@ -699,14 +765,17 @@ impl Store {
 
     pub async fn remember_idempotent(
         &self,
+        scope: &str,
         key: &str,
         fingerprint: &str,
         status: u16,
         body: &Value,
     ) -> Result<(), ApiError> {
         sqlx::query(
-            "INSERT OR REPLACE INTO idempotency(key, fingerprint, status, body, created_at) VALUES (?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO idempotency(scope, key, fingerprint, status, body, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
         )
+        .bind(scope)
         .bind(key)
         .bind(fingerprint)
         .bind(status as i64)
@@ -716,6 +785,19 @@ impl Store {
         .await
         .map_err(db)?;
         Ok(())
+    }
+
+    /// 清理过期的幂等记录，返回删除行数。
+    ///
+    /// 这张表记录的是「同一次写请求重放」的窗口，不是业务数据：过了窗口再重放
+    /// 应当按新请求处理。不清理会无界增长，且每行都带完整响应体。
+    pub async fn prune_idempotent(&self, before: &str) -> Result<u64, ApiError> {
+        let result = sqlx::query("DELETE FROM idempotency WHERE created_at < ?")
+            .bind(before)
+            .execute(&self.pool)
+            .await
+            .map_err(db)?;
+        Ok(result.rows_affected())
     }
 
     pub async fn insert_preview(
@@ -781,6 +863,17 @@ fn operation_row(row: sqlx::sqlite::SqliteRow) -> StoredOperation {
     let result: Option<String> = row.try_get("result").ok().flatten();
     let error: Option<String> = row.try_get("error").ok().flatten();
     let refs: String = row.try_get("resource_refs").unwrap_or_else(|_| "[]".into());
+    let action: Value = row
+        .try_get::<String, _>("action")
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or(Value::Null);
+    // 阶段 01 约定：使用方任务编号在执行查询中原样带回，不改写成 operationId 等内部编号。
+    let caller_task_id = action
+        .get("callerTaskId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
     let operation = json!({
         "operationId": row.try_get::<String, _>("id").unwrap_or_default(),
         "kind": row.try_get::<String, _>("kind").unwrap_or_default(),
@@ -789,6 +882,7 @@ fn operation_row(row: sqlx::sqlite::SqliteRow) -> StoredOperation {
         "cancellable": row.try_get::<i64, _>("cancellable").unwrap_or(0) != 0,
         "retryable": row.try_get::<i64, _>("retryable").unwrap_or(0) != 0,
         "retryOf": row.try_get::<Option<String>, _>("retry_of").ok().flatten(),
+        "callerTaskId": caller_task_id,
         "resourceRefs": serde_json::from_str::<Value>(&refs).unwrap_or_else(|_| json!([])),
         "resultSummary": result.and_then(|text| serde_json::from_str::<Value>(&text).ok()),
         "errorSummary": error.and_then(|text| serde_json::from_str::<Value>(&text).ok()),
@@ -797,11 +891,7 @@ fn operation_row(row: sqlx::sqlite::SqliteRow) -> StoredOperation {
     });
     StoredOperation {
         operation,
-        action: row
-            .try_get::<String, _>("action")
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .unwrap_or(Value::Null),
+        action,
         request_id: row.try_get::<String, _>("request_id").unwrap_or_default(),
     }
 }

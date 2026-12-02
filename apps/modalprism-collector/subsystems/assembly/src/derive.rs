@@ -50,8 +50,10 @@ impl DerivationProducer for Registry {
         }
         if module.starts_with("derive-embedding") {
             let produced = embedding(input)?;
-            self.embedding_hits
-                .fetch_add(usize::from(produced.is_some()), std::sync::atomic::Ordering::Relaxed);
+            self.embedding_hits.fetch_add(
+                usize::from(produced.is_some()),
+                std::sync::atomic::Ordering::Relaxed,
+            );
             return Ok(produced);
         }
         Err(format!("产出方未注册: {module}"))
@@ -280,6 +282,9 @@ mod tests {
         let other = hash_embedding("另一段完全不同的文字");
         assert_ne!(first, other);
         let norm: f32 = first.iter().map(|v| v * v).sum::<f32>().sqrt();
-        assert!((norm - 1.0).abs() < 1e-5, "L2 归一化后模长为 1，实际 {norm}");
+        assert!(
+            (norm - 1.0).abs() < 1e-5,
+            "L2 归一化后模长为 1，实际 {norm}"
+        );
     }
 }

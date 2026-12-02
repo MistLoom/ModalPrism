@@ -1,0 +1,482 @@
+info:
+  description: 由端点表自动转写；端点变动后按文件头注释重新生成。
+  title: ModalPrism 公共 API
+  version: 1.0.0
+openapi: 3.0.0
+paths:
+  /catalog/accessMethods:
+    get:
+      summary: 接入方式目录
+  /catalog/adapterDrafts:
+    get:
+      summary: 适配器草稿清单
+    post:
+      summary: 由分析结果生成适配器草稿
+  /catalog/adapterDrafts/{draftId}/approve:
+    post:
+      summary: 批准草稿并落盘（需 If-Match）
+  /catalog/adapterDrafts/{draftId}/reject:
+    post:
+      summary: 驳回草稿（需 If-Match）
+  /catalog/adapters:
+    get:
+      summary: 可用适配器目录
+  /catalog/bindings:
+    get:
+      summary: 按键绑定清单
+    post:
+      summary: 登记一条按键绑定
+  /catalog/bindings/{bindingId}:
+    delete:
+      summary: 删除按键绑定（需 If-Match）
+    get:
+      summary: 按键绑定详情
+    patch:
+      summary: 修改按键绑定（需 If-Match）
+  /catalog/sourceAnalyses:
+    post:
+      summary: 让模型分析目标地址，返回异步操作
+  /catalog/sourceGroups:
+    get:
+      summary: 信源分类清单（内置分类随默认项目落地）
+    post:
+      summary: 新建信源分类
+  /catalog/sourceGroups/bindings:
+    post:
+      summary: 批量把信源移入分类或退回未分组
+  /catalog/sourceGroups/{groupId}:
+    delete:
+      summary: 删除分类，成员退回未分组（内置分类不可删）
+    patch:
+      summary: 重命名或改写分类描述
+  /catalog/sourceTypes:
+    get:
+      summary: 信源类型注册表与默认剧本
+  /catalog/sources:
+    get:
+      summary: 信源清单，可按关键词、状态与项目范围筛选
+    post:
+      summary: 新建信源
+  /catalog/sources/{sourceId}:
+    delete:
+      summary: 删除信源，返回异步操作（需 If-Match）
+    get:
+      summary: 信源详情与 ETag
+    patch:
+      summary: 修改信源声明（需 If-Match）
+  /catalog/sources/{sourceId}/bindings:
+    patch:
+      summary: 整体替换信源的按键绑定
+  /catalog/sources/{sourceId}/disable:
+    post:
+      summary: 停用信源（需 If-Match）
+  /catalog/sources/{sourceId}/enable:
+    post:
+      summary: 启用信源（需 If-Match）
+  /catalog/sources/{sourceId}/probe:
+    post:
+      summary: 探测信源可达性，返回异步操作
+  /catalog/sources/{sourceId}/share:
+    post:
+      summary: 把信源共享给其他项目
+  /catalog/sources/{sourceId}/unshare:
+    post:
+      summary: 取消共享
+  /catalog/templates:
+    get:
+      summary: 场景模板目录
+  /collection/jobs:
+    post:
+      summary: 批量作业：选一批信源立即采集一次
+  /collection/plans:
+    get:
+      summary: 计划清单，含投递目标与运行态摘要
+    post:
+      summary: 新建计划，可同时声明投递目标
+  /collection/plans/{planId}:
+    delete:
+      summary: 删除计划，并清掉它的投递规则
+    get:
+      summary: 计划详情
+    patch:
+      summary: 修改计划（需 If-Match）；投递目标留空数组即关闭
+  /collection/plans/{planId}/pause:
+    post:
+      summary: 暂停计划（需 If-Match）
+  /collection/plans/{planId}/resume:
+    post:
+      summary: 恢复计划（需 If-Match）
+  /collection/runs:
+    get:
+      summary: 采集运行记录
+    post:
+      summary: 手动触发一次采集，返回异步操作；track 为 backfill 时走补历史进度
+  /collection/runs/{runId}:
+    get:
+      summary: 单次采集运行的明细
+  /collection/strategies:
+    get:
+      summary: 策略清单：可复用的节律/额度/停止策略定义
+    post:
+      summary: 新建策略，供多个计划引用复用
+  /collection/strategies/{strategyId}:
+    delete:
+      summary: 删除策略；仍被计划引用时拒绝
+    get:
+      summary: 策略详情
+    patch:
+      summary: 修改策略；引用它的计划在下次解析时生效
+  /content/items:
+    get:
+      summary: 内容清单；sourceId 形如 source/xxx
+  /content/items/batch:
+    post:
+      summary: 批量打标签、移除标签或删除
+  /content/items/purge:
+    post:
+      summary: 按条件清空内容，可先 dryRun 预演
+  /content/items/{contentId}:
+    delete:
+      summary: 永久删除内容与派生数据（需 If-Match）
+    get:
+      summary: 内容详情与正文
+    patch:
+      summary: 改标题或标签（需 If-Match）
+  /content/items/{contentId}/blobs/{kind}:
+    get:
+      summary: 数据面原始字节（图片/音视频/文件）
+  /content/items/{contentId}/blobs/{kind}/{variant}:
+    get:
+      summary: 按变体取数据面原始字节
+  /content/items/{contentId}/body:
+    get:
+      summary: 只取正文
+  /content/items/{contentId}/facets:
+    get:
+      summary: 这条内容的全部数据面（类型/变体/版本/大小）
+  /content/items/{contentId}/facets/{kind}:
+    get:
+      summary: 按类型读数据面，缺省取最新一面
+  /content/items/{contentId}/facets/{kind}/{variant}:
+    get:
+      summary: 按类型与变体读数据面（同类型多份数据）
+  /content/items/{contentId}/lineage:
+    get:
+      summary: 与其他内容的关联图
+  /content/items/{contentId}/relations:
+    get:
+      summary: 已登记的关系
+  /content/items/{contentId}/versions:
+    get:
+      summary: 版本历史（只追加）
+  /content/process:
+    post:
+      summary: 对已保存原文重新识别：加工任务，不采集、不改写采集位置
+  /content/replays:
+    post:
+      summary: 按快照重建当前版本
+  /content/snapshots:
+    get:
+      summary: 已发布快照
+  /delivery/channels:
+    get:
+      summary: 通知渠道清单；地址只回传主机
+    post:
+      summary: 新增通知渠道（webhook / feishu）
+  /delivery/channels/{channelId}:
+    delete:
+      summary: 删除通知渠道（需 If-Match）
+    patch:
+      summary: 修改通知渠道（需 If-Match）；回传掩码地址表示不修改
+  /delivery/channels/{channelId}/test:
+    post:
+      summary: 发一条测试消息验证渠道可用
+  /delivery/endpoints:
+    get:
+      summary: 外部 API 目标清单
+    post:
+      summary: 新增外部 API 目标
+  /delivery/endpoints/{endpointId}:
+    delete:
+      summary: 删除外部 API 目标
+    patch:
+      summary: 修改外部 API 目标（需 If-Match）
+  /delivery/jobs:
+    post:
+      summary: 手动投递一批内容，返回异步操作
+  /delivery/records:
+    get:
+      summary: 投递记录
+  /delivery/records/{recordId}:
+    get:
+      summary: 单次投递的逐目标结果
+  /delivery/rules:
+    get:
+      summary: 自动投递规则
+    post:
+      summary: 新建自动投递规则
+  /delivery/rules/{ruleId}:
+    delete:
+      summary: 删除规则，历史记录保留
+    patch:
+      summary: 修改规则（需 If-Match）；改目标会重新计数
+  /delivery/targets:
+    get:
+      summary: 可用投递目标：模型、外部 API、通知渠道
+  /dictionary:
+    get:
+      summary: 语义字典：程序值到用户文案的映射
+  /external/apiDocs:
+    get:
+      summary: HTTP 接口清单（脚本友好的扁平结构）
+  /external/protocols:
+    get:
+      summary: 本页数据：协议、方法清单与快速指引
+  /fetch:
+    post:
+      summary: 抓取网页正文（上限 2MB）
+  /maintenance/factoryResetPreviews:
+    post:
+      summary: 恢复出厂的预演
+  /maintenance/factoryResets:
+    post:
+      summary: 执行恢复出厂（需 If-Match 与确认令牌）
+  /maintenance/integrityReports/{reportId}:
+    get:
+      summary: 完整性报告
+  /maintenance/resetPreviews:
+    post:
+      summary: 按域清理的预演
+  /maintenance/resets:
+    post:
+      summary: 执行按域清理（需 If-Match 与确认令牌）
+  /monitor/chains:
+    get:
+      summary: 调用链
+  /monitor/events:
+    get:
+      summary: 监测事件流
+  /monitor/graph:
+    get:
+      summary: 能力拓扑
+  /monitor/stats:
+    get:
+      summary: 框架监测统计
+  /monitor/summary:
+    get:
+      summary: 监测摘要：吞吐、延迟与错误率
+  /notifications/center:
+    get:
+      summary: 本机通知中心，含未读数
+    post:
+      summary: 标记已读：指定 ids 或全部
+  /notifications/center/catalog:
+    get:
+      summary: 通知分类目录
+  /notifications/center/settings:
+    get:
+      summary: 通知开关
+    patch:
+      summary: 改通知开关
+  /notifications/push/channels:
+    get:
+      summary: 推送渠道清单
+    post:
+      summary: 新增推送渠道
+  /notifications/push/channels/{channelId}:
+    delete:
+      summary: 删除推送渠道
+    patch:
+      summary: 修改推送渠道（需 If-Match）
+  /notifications/push/platforms:
+    get:
+      summary: 推送平台与可订阅事件
+  /notifications/push/records:
+    get:
+      summary: 推送记录
+  /notifications/push/records/{recordId}:
+    get:
+      summary: 单条推送明细
+  /notifications/push/test:
+    post:
+      summary: 推送连通检测
+  /observability/auditEvents:
+    get:
+      summary: 审计事件
+  /observability/egressHosts/{host}/reset:
+    post:
+      summary: 复位指定主机的出站状态
+  /observability/egressStatus:
+    get:
+      summary: 出站主机状态：限速、退避与最近结果
+  /observability/events:
+    get:
+      summary: 业务事件
+  /observability/exports:
+    post:
+      summary: 导出日志、事件或审计
+  /observability/logs:
+    get:
+      summary: 运行日志
+  /operations:
+    get:
+      summary: 异步操作清单
+  /operations/derivations/run:
+    post:
+      summary: 立即跑一轮声明式派生
+  /operations/health:
+    get:
+      summary: 当前健康快照
+  /operations/healthHistory:
+    get:
+      summary: 健康历史
+  /operations/healthRecomputations:
+    post:
+      summary: 按历史记录重算健康
+  /operations/queues:
+    get:
+      summary: 队列与暂停状态
+  /operations/queues/{queueId}/pause:
+    post:
+      summary: 暂停队列
+  /operations/queues/{queueId}/resume:
+    post:
+      summary: 恢复队列
+  /operations/tasks:
+    get:
+      summary: 采集任务清单
+  /operations/tasks/batch:
+    post:
+      summary: 批量重排、取消或删除任务
+  /operations/tasks/purge:
+    post:
+      summary: 按条件清理任务，可先 dryRun
+  /operations/tasks/{taskId}/run:
+    post:
+      summary: 立即执行一次任务
+  /operations/{operationId}:
+    get:
+      summary: 操作进度与结果摘要
+  /operations/{operationId}/cancel:
+    post:
+      summary: 请求取消
+  /operations/{operationId}/events:
+    get:
+      summary: 操作事件流
+  /operations/{operationId}/retry:
+    post:
+      summary: 重试失败操作
+  /parse:
+    post:
+      summary: 结构化抽取
+  /preconditions:
+    get:
+      summary: 就绪检查：每个接入面缺什么、去哪里配
+  /projects:
+    get:
+      summary: 项目清单
+    post:
+      summary: 新建项目
+  /projects/{projectId}:
+    delete:
+      summary: 删除项目与其归属关系
+    get:
+      summary: 项目详情
+    patch:
+      summary: 修改项目
+  /projects/{projectId}/resources:
+    get:
+      summary: 项目下的资源归属
+    post:
+      summary: 绑定资源到项目
+  /projects/{projectId}/resources/{kind}/{resourceId}:
+    delete:
+      summary: 解除绑定
+  /projects/{projectId}/wizard:
+    get:
+      summary: 起步清单：每一步的完成度与下一步
+  /search:
+    post:
+      summary: 统一搜索入口
+  /search/engines:
+    get:
+      summary: 搜索引擎清单与状态
+  /search/engines/test:
+    post:
+      summary: 搜索引擎连通检测
+  /search/platforms:
+    get:
+      summary: 搜索平台开关
+    put:
+      summary: 保存搜索平台开关
+  /settings/apply:
+    post:
+      summary: 应用一组改动（需 If-Match），生成新一代配置
+  /settings/configStatus:
+    get:
+      summary: 配置文件加载状态与来源
+  /settings/diff:
+    post:
+      summary: 查看改动影响
+  /settings/effective:
+    get:
+      summary: 当前生效值，含 ETag
+  /settings/history:
+    get:
+      summary: 配置代际历史
+  /settings/models:
+    get:
+      summary: 已登记模型
+    post:
+      summary: 登记模型（远端 API、本地服务或本地 CLI）
+  /settings/models/cliCandidates:
+    get:
+      summary: 本机可用的命令行模型候选
+  /settings/models/discover:
+    post:
+      summary: 按端点与密钥拉取平台当前模型清单
+  /settings/models/test:
+    post:
+      summary: 用一次真实调用验证模型可用
+  /settings/models/{modelId}:
+    delete:
+      summary: 删除模型；仍被投递规则引用时会被拒绝
+    patch:
+      summary: 修改模型
+  /settings/prompts:
+    get:
+      summary: 提示词清单
+    post:
+      summary: 新建提示词
+  /settings/prompts/{promptId}/versions:
+    post:
+      summary: 追加提示词版本（需 If-Match）
+  /settings/rollback:
+    post:
+      summary: 回滚到指定代际（需 If-Match）
+  /settings/schema:
+    get:
+      summary: 可配置项清单：分组、类型与范围
+  /settings/skills:
+    get:
+      summary: 技能清单
+    post:
+      summary: 新建技能
+  /settings/skills/{skillId}/versions:
+    post:
+      summary: 追加技能版本（需 If-Match）
+  /settings/validate:
+    post:
+      summary: 只校验，不落盘
+  /system/overview:
+    get:
+      summary: 工作台汇总：信源、任务、内容与投递计数
+  /system/status:
+    get:
+      summary: 进程状态、配置代际与监听地址
+  /tools:
+    get:
+      summary: 工具动词目录（与 CLI、MCP 同源）
+  /tools/{verb}:
+    post:
+      summary: 执行一个工具动词，参数随动词而定

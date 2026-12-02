@@ -174,6 +174,10 @@ pipeline:
 | `modalprism-console`（Node） | 托管 SPA，把 `/api/v1` 逐字节透明代理 | HTTP，`127.0.0.1:17890` |
 | `modalprism-agent` | 只读表面（查询 / 健康 / 信源清单 / 配置溯源 / 类型视图），`mp agent` 是它的短调用名 | MCP stdio |
 
+### 多机部署的写入规则
+
+写入面（采集、加工、配置变更）只允许**一个** collector 实例执行：数据落库、采集位置与幂等占位在 SQLite/单库部署下按"同一请求重复提交只生效一次"保证，但两个写入进程会相互争抢采集位置与配置文件。多机部署时固定一台跑 `modalprism-collector`，其余机器以只读表面（`modalprism-agent`、控制台代理）访问；跨机写请求必须带 `Authorization: Bearer` 服务令牌，且令牌只下发给承担写入的那台。
+
 ## 快速开始
 
 ### 构建
@@ -344,9 +348,12 @@ curl -s "http://127.0.0.1:17880/api/v1/catalog/sources?limit=20"
 curl -s "http://127.0.0.1:17880/api/v1/content/items?query=agent&limit=10"
 curl -s http://127.0.0.1:17880/api/v1/operations/op_01...
 curl -s -X POST http://127.0.0.1:17880/api/v1/collection/runs \
-  -H 'idempotency-key: manual-1' -H 'content-type: application/json' \
-  -d '{"sourceId":"openai-news","mode":"normal"}'
+  -H 'idempotency-key: manual-1' -H 'x-request-id: req_manual_1' \
+  -H 'content-type: application/json' \
+  -d '{"sourceId":"openai-news","mode":"normal","callerTaskId":"task-0001"}'
 ```
+
+写请求必须同时带 `Idempotency-Key`（8 至 200 个字符）与 `X-Request-Id`，跨机部署再带 `Authorization: Bearer` 服务令牌；只读的检索、抓取与试解析不需要这两个头。`callerTaskId` 是使用方自己的任务编号，下达时传入、查询与送达时原样带回。
 
 异步动作返回 `202`、Operation 正文与 `Location`。同一表面覆盖 catalog、collection、content、delivery、notifications、search、settings、operations、observability 与 monitor；不提供通用 Ability invoke，也不提供原始配置文件的直接读写。
 

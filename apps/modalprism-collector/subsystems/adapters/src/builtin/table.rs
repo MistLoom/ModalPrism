@@ -457,8 +457,7 @@ mod tests {
             "publishedAt": "observed_at"
         });
         adapter.validate(&spec).unwrap();
-        let html =
-            "<table id=\"records\"><thead><tr><th>Name</th><th>When</th><th>Link</th></tr></thead>\
+        let html = "<table id=\"records\"><thead><tr><th>Name</th><th>When</th><th>Link</th></tr></thead>\
                     <tbody><tr><td>Alpha</td><td>2026-01-02T03:04:05Z</td>\
                     <td><a href=\"/a\">src</a></td></tr></tbody></table>";
         let out = adapter.discover(&input(html), &spec).await.unwrap();

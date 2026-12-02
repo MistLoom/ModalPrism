@@ -21,7 +21,16 @@ pub async fn run(
     let run_now = args.run_now.unwrap_or(false);
     crate::map(
         services
-            .task_create(&args.source, args.queue, run_now, args.locator)
+            // 能力面的手动触发按日常追加处理；补历史带范围条件，走 HTTP 下达。
+            .task_create(
+                &args.source,
+                args.queue,
+                run_now,
+                args.locator,
+                false,
+                assembly::domain::Track::Forward,
+                assembly::TaskRange::default(),
+            )
             .await,
     )
 }

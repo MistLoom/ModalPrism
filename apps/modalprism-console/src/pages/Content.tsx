@@ -19,6 +19,7 @@ import {
   listSources,
   listSourceTypes,
   patchContent,
+  processContent,
   replaySnapshot,
 } from "../lib/api";
 import { isHtmlBody } from "../lib/article";
@@ -26,7 +27,7 @@ import { facetKindLabel } from "../lib/facets";
 import { contentKindLabel, relative, stamp } from "../lib/format";
 import { ProjectScopeBadge } from "../lib/project";
 import { navigate } from "../lib/router";
-import type { ContentDetail, ContentItem, Snapshot, SourceTypeRecord } from "../lib/types";
+import type { ContentDetail, SubjectInstance, Snapshot, SourceTypeRecord } from "../lib/types";
 
 // 类型→来源两级筛选：按 sourceId 派生信源类型（不落库）。
 function sourceKey(id: string): string {
@@ -36,7 +37,7 @@ function sourceKey(id: string): string {
 export function ContentPage() {
   const { notify, run } = useUi();
   const [tab, setTab] = useState<"items" | "snapshots">("items");
-  const [items, setItems] = useState<ContentItem[] | null>(null);
+  const [items, setItems] = useState<SubjectInstance[] | null>(null);
   const [snapshots, setSnapshots] = useState<Snapshot[] | null>(null);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(50);
@@ -52,7 +53,7 @@ export function ContentPage() {
   const [busy, setBusy] = useState(false);
   const [typeFilter, setTypeFilter] = useState("all");
   const [typeRecords, setTypeRecords] = useState<SourceTypeRecord[]>([]);
-  const [deliver, setDeliver] = useState<ContentItem[] | null>(null);
+  const [deliver, setDeliver] = useState<SubjectInstance[] | null>(null);
   const [sourceTypes, setSourceTypes] = useState<Map<string, string>>(new Map());
   const [sourceNames, setSourceNames] = useState<Map<string, string>>(new Map());
 
@@ -143,6 +144,26 @@ export function ContentPage() {
     } catch (problem) {
       if (!started) {
         notify("bad", `${label}失败`, problem instanceof Error ? problem.message : undefined);
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // 重新加工：对选中内容按声明重新识别，结果以新版本落库，不改采集位置。
+  async function reprocess(ids: string[]) {
+    if (!ids.length) return;
+    setBusy(true);
+    let started = false;
+    try {
+      const operation = await processContent({ contentIds: ids });
+      started = true;
+      await run(operation, "重新加工");
+      setSelection([]);
+      await load();
+    } catch (problem) {
+      if (!started) {
+        notify("bad", "重新加工失败", problem instanceof Error ? problem.message : undefined);
       }
     } finally {
       setBusy(false);
@@ -249,6 +270,9 @@ export function ContentPage() {
           </button>
           <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void act("批量移除标签", selection, "removeTags", ["待复核"])}>
             移除标记
+          </button>
+          <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void reprocess(selection)}>
+            重新加工
           </button>
           <button type="button" className="btn btn-sm btn-danger" disabled={busy} onClick={() => void act("删除选中内容", selection, "delete")}>
             <IconTrash size={12} /> 删除

@@ -299,6 +299,11 @@ fn access_task_roundtrip() {
         batch_key: None,
         pipeline: None,
         vectorize: false,
+        single_locator: false,
+        track: strata_model::Track::Forward,
+        since: None,
+        until: None,
+        limit: None,
         generation: 4,
     };
     task.validate().unwrap();

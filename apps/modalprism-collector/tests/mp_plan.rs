@@ -11,7 +11,7 @@ use std::time::Duration;
 use ability_support::{InstanceId, MethodId};
 use assembly::Binds;
 use config::builtin_presets;
-use frame_core::{Gateway, InvokeRequest};
+use frame_core::InvokeRequest;
 use serde_json::{Value, json};
 
 fn write(dir: &Path, rel: &str, body: &str) {
@@ -218,6 +218,19 @@ async fn paused_plan_refuses_run_until_resumed() {
     boot.running.shutdown().await.unwrap();
 }
 
+async fn wait_http(base: &str) {
+    for _ in 0..100 {
+        if reqwest::get(format!("{base}/api/v1/system/status"))
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("领域 API 未就绪");
+}
+
 #[tokio::test]
 async fn plan_get_exposes_progress_and_cursors() {
     let boot = boot().await;
@@ -240,6 +253,44 @@ async fn plan_get_exposes_progress_and_cursors() {
     assert!(cursor.get("lastRunAt").is_some(), "游标行应含 lastRun");
     assert!(cursor.get("lastError").is_some(), "游标行应含 lastError");
     assert!(cursor.get("health").is_some(), "游标行应含 health");
+    // 补历史的两项：没有它们就分不清「历史补齐了没有」。
+    assert!(cursor.get("backfillCursor").is_some(), "游标行应含 backfillCursor");
+    assert!(cursor.get("backfillRange").is_some(), "游标行应含 backfillRange");
+    boot.running.shutdown().await.unwrap();
+}
+
+/// HTTP 的 `GET /collection/plans/{planId}` 必须与 `plan.get` 返回同一形状。
+///
+/// 只返回计划本身会让调用方看不到分项游标——平台据此展示「待获取 / 已获取」
+/// 与「历史补齐了没有」。两处形状不一致时，页面会静默显示为空进度，
+/// 而不是报错，因此这条必须由可执行用例固定。
+#[tokio::test]
+async fn plan_detail_http_carries_cursors() {
+    let boot = boot().await;
+    boot.seed_source("http-feed", "https://example.com/feed").await;
+    let plan = seed_plan(&boot, "http-plan", "http-feed").await;
+    let slug = plan["id"].as_str().unwrap().to_string();
+
+    let base = format!("http://{}", boot.running.http());
+    let http = reqwest::Client::new();
+    wait_http(&base).await;
+    let detail: Value = http
+        .get(format!("{base}/api/v1/collection/plans/{slug}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let cursors = detail["cursors"]
+        .as_array()
+        .unwrap_or_else(|| panic!("计划详情应带游标清单: {detail}"));
+    assert_eq!(cursors.len(), 1, "{detail}");
+    assert_eq!(cursors[0]["sourceId"], json!("http-feed"));
+    assert!(cursors[0].get("acceptedCursor").is_some(), "{detail}");
+    assert!(cursors[0].get("backfillCursor").is_some(), "{detail}");
+    assert!(cursors[0].get("backfillRange").is_some(), "{detail}");
     boot.running.shutdown().await.unwrap();
 }
 

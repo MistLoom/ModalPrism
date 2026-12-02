@@ -142,10 +142,8 @@ pub async fn call(
             // 计划级一轮（planId）与单信源手动触发（sourceId，旧契约）二选一：
             // 带 planId 时立即跑一轮不重置游标；旧客户端的 sourceId 路径不变。
             let map = util::object(&args)?;
-            if let Some(plan_id) = util::optional_text(map, "planId")?.filter(|id| !id.is_empty())
-            {
-                return crate::collection::plan_run_value(state, &project_id, plan_id.trim())
-                    .await;
+            if let Some(plan_id) = util::optional_text(map, "planId")?.filter(|id| !id.is_empty()) {
+                return crate::collection::plan_run_value(state, &project_id, plan_id.trim()).await;
             }
             crate::collection::create_run_value(state, &args).await
         }
@@ -155,9 +153,7 @@ pub async fn call(
             let strategy_id = util::text(map, "strategyId")?.trim().to_string();
             crate::collection::strategy_row_owned(app, &strategy_id)
         }
-        "strategy.new" => {
-            crate::collection::create_strategy_value(app, &project_id, &args).await
-        }
+        "strategy.new" => crate::collection::create_strategy_value(app, &project_id, &args).await,
         "strategy.set" => {
             let map = util::object(&args)?;
             let strategy_id = util::text(map, "strategyId")?.trim().to_string();
@@ -195,9 +191,10 @@ async fn once(state: &AppState, args: &Value, allow_file: bool) -> Result<Value,
     {
         return once_from_search(state, args, search_id, allow_file).await;
     }
-    let request = assembly::tools::OnceRequest::parse_for_surface(&state.services, args, allow_file)
-        .await
-        .map_err(tool_error)?;
+    let request =
+        assembly::tools::OnceRequest::parse_for_surface(&state.services, args, allow_file)
+            .await
+            .map_err(tool_error)?;
     assembly::tools::once(&state.services, request)
         .await
         .map_err(tool_error)
@@ -225,7 +222,10 @@ async fn once_from_search(
             "检索记录 {search_id} 里没有可用 URL"
         )));
     }
-    let index = args.get("index").and_then(Value::as_u64).map(|value| value as usize);
+    let index = args
+        .get("index")
+        .and_then(Value::as_u64)
+        .map(|value| value as usize);
     let targets: Vec<(usize, &String)> = urls
         .iter()
         .enumerate()

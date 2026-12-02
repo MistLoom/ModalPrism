@@ -153,9 +153,8 @@ pub fn apply(
             "text": text,
         });
         for mount in mounts {
-            let factor = measure(&mount.id).ok_or_else(|| {
-                AdapterError::config(format!("未知因子: {}", mount.id))
-            })?;
+            let factor = measure(&mount.id)
+                .ok_or_else(|| AdapterError::config(format!("未知因子: {}", mount.id)))?;
             let meta = factor.meta();
             let key = FactorMemo::key(meta.id, meta.version, &unit, &mount.spec);
             if memo.successes.contains(&key) {
@@ -265,7 +264,8 @@ mod tests {
     fn record_carries_full_contract() {
         let mut memo = FactorMemo::new();
         let ops = vec![text_facet("正文内容", "p0")];
-        let (derived, processed) = apply(&ops, &[mount(json!({}))], &mut memo, Some(AS_OF)).unwrap();
+        let (derived, processed) =
+            apply(&ops, &[mount(json!({}))], &mut memo, Some(AS_OF)).unwrap();
         assert_eq!(processed, 1);
         let Op::PutFacet {
             target,
@@ -321,14 +321,21 @@ mod tests {
     fn duplicate_mount_skips_by_input_hash_and_counts_as_success() {
         let mut memo = FactorMemo::new();
         let ops = vec![text_facet("同一份正文", "p0")];
-        let (first, processed_first) = apply(&ops, &[mount(json!({}))], &mut memo, Some(AS_OF)).unwrap();
+        let (first, processed_first) =
+            apply(&ops, &[mount(json!({}))], &mut memo, Some(AS_OF)).unwrap();
         assert_eq!((processed_first, first.len()), (1, 1));
         // 同一输入哈希：成功产出复用为 skipped，视为成功。
-        let (second, processed_again) = apply(&ops, &[mount(json!({}))], &mut memo, Some(AS_OF)).unwrap();
+        let (second, processed_again) =
+            apply(&ops, &[mount(json!({}))], &mut memo, Some(AS_OF)).unwrap();
         assert_eq!((processed_again, second.len()), (0, 0));
         // 不同参数是不同输入哈希，重新测度。
-        let (_, processed_other) =
-            apply(&ops, &[mount(json!({"band": "自定义不影响密度"}))], &mut memo, Some(AS_OF)).unwrap();
+        let (_, processed_other) = apply(
+            &ops,
+            &[mount(json!({"band": "自定义不影响密度"}))],
+            &mut memo,
+            Some(AS_OF),
+        )
+        .unwrap();
         assert_eq!(processed_other, 1);
     }
 
@@ -366,14 +373,17 @@ mod tests {
             target: Target::Alias("p0".into()),
             kind: FacetKind::Json,
             variant: Some("discovery".into()),
-            body: Body::Struct { value: json!({"labels": ["dense"]}) },
+            body: Body::Struct {
+                value: json!({"labels": ["dense"]}),
+            },
             media_type: Some("application/json".into()),
             lineage: LineageInput {
                 inputs: Vec::new(),
                 params_hash: "h0".into(),
             },
         }];
-        let (derived, processed) = apply(&ops, &[mount(json!({}))], &mut memo, Some(AS_OF)).unwrap();
+        let (derived, processed) =
+            apply(&ops, &[mount(json!({}))], &mut memo, Some(AS_OF)).unwrap();
         assert_eq!((processed, derived.len()), (0, 0));
     }
 }

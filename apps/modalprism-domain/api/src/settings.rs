@@ -658,7 +658,11 @@ async fn seed_models(state: &AppState) -> Result<(), ApiError> {
             entries
                 .flatten()
                 .map(|entry| entry.path())
-                .filter(|path| path.extension().and_then(|ext| ext.to_str()).is_some_and(is_yaml))
+                .filter(|path| {
+                    path.extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(is_yaml)
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -670,7 +674,10 @@ async fn seed_models(state: &AppState) -> Result<(), ApiError> {
         let Ok(value) = serde_yaml::from_str::<Value>(&text) else {
             continue;
         };
-        let file = path.file_name().and_then(|name| name.to_str()).unwrap_or("model.yaml");
+        let file = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("model.yaml");
         let Ok(spec) = workflow::ModelSpec::parse(file, &value) else {
             continue;
         };
@@ -680,7 +687,11 @@ async fn seed_models(state: &AppState) -> Result<(), ApiError> {
             .and_then(|id| id.rsplit('/').next())
             .filter(|slug| !slug.is_empty())
             .map(str::to_string)
-            .or_else(|| path.file_stem().and_then(|stem| stem.to_str()).map(str::to_string))
+            .or_else(|| {
+                path.file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .map(str::to_string)
+            })
             .unwrap_or_else(|| "model".into());
         let id = format!("model/{slug}");
         if state.store.get_document("model", &id).await?.is_some() {
@@ -772,11 +783,7 @@ fn defaults() -> Map<String, Value> {
 /// 设置是默认值的投影，每个读接口都依赖它。清空或恢复出厂中途失败会把它删掉，
 /// 此时重建比把「设置尚未初始化」扩散到整站更安全。
 async fn settings_doc(state: &AppState) -> Result<(Value, i64), ApiError> {
-    if let Some(doc) = state
-        .store
-        .get_document(SETTINGS_KIND, SETTINGS_ID)
-        .await?
-    {
+    if let Some(doc) = state.store.get_document(SETTINGS_KIND, SETTINGS_ID).await? {
         return Ok((doc.body, doc.version));
     }
     seed(state).await?;
@@ -1329,9 +1336,9 @@ fn read_capability(map: &Map<String, Value>) -> Result<Map<String, Value>, ApiEr
         patch.insert("reasoning".into(), json!(enabled));
     }
     if let Some(value) = map.get("modalities") {
-        let list = value.as_array().ok_or_else(|| {
-            ApiError::validation("modalities", "type", "输入模态必须是数组")
-        })?;
+        let list = value
+            .as_array()
+            .ok_or_else(|| ApiError::validation("modalities", "type", "输入模态必须是数组"))?;
         let mut picked: Vec<String> = Vec::new();
         for item in list {
             let name = item.as_str().ok_or_else(|| {
@@ -1450,7 +1457,8 @@ async fn create_model(
         "headers": map.get("headers").cloned().unwrap_or(json!({})),
         "createdAt": now(),
     });
-    if let (Some(target), Some(defaults)) = (doc.as_object_mut(), capability_defaults().as_object()) {
+    if let (Some(target), Some(defaults)) = (doc.as_object_mut(), capability_defaults().as_object())
+    {
         for (key, value) in defaults {
             target.insert(key.clone(), value.clone());
         }
@@ -1709,10 +1717,15 @@ async fn discover_models(
     let parsed = url::Url::parse(&endpoint)
         .map_err(|_| ApiError::validation("endpoint", "format", "不是有效地址"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(ApiError::validation("endpoint", "scheme", "只接受 http/https"));
+        return Err(ApiError::validation(
+            "endpoint",
+            "scheme",
+            "只接受 http/https",
+        ));
     }
     let inline = util::optional_text(map, "secretValue")?.filter(|value| !value.trim().is_empty());
-    let secret_ref = util::optional_text(map, "secretRef")?.filter(|value| !value.trim().is_empty());
+    let secret_ref =
+        util::optional_text(map, "secretRef")?.filter(|value| !value.trim().is_empty());
     let key = inline.or_else(|| secret_ref.and_then(|name| std::env::var(name).ok()));
     let mut headers = vec![("accept".to_string(), "application/json".to_string())];
     if let Some(key) = key.filter(|value| !value.trim().is_empty()) {
@@ -2145,7 +2158,8 @@ mod tests {
 
     #[test]
     fn discovers_models_prefix_and_names() {
-        let body = json!({"models": [{"name": "models/gemini-4-argon"}, {"id": "gemini-3.8-flash"}]});
+        let body =
+            json!({"models": [{"name": "models/gemini-4-argon"}, {"id": "gemini-3.8-flash"}]});
         assert_eq!(
             discovered_ids(&body),
             vec!["gemini-3.8-flash", "gemini-4-argon"]

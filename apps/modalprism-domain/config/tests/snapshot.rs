@@ -223,7 +223,9 @@ fn extraneous_files_are_skipped_with_warnings() {
         "草稿应记一条跳过提示: {warnings:?}"
     );
     assert!(
-        !warnings.iter().any(|item| item.file.starts_with("workflows/")),
+        !warnings
+            .iter()
+            .any(|item| item.file.starts_with("workflows/")),
         "遗留目录整棵跳过，不逐文件告警: {warnings:?}"
     );
     // 不带警告的调用方拿到的仍是同一份快照。
@@ -977,8 +979,7 @@ fn strategy_vectorize_must_be_boolean() {
     let error = validate(dir.path(), &options()).unwrap_err();
     let text = error.to_string();
     assert!(
-        text.contains("strategies/demo.yaml")
-            && (text.contains("布尔") || text.contains("schema")),
+        text.contains("strategies/demo.yaml") && (text.contains("布尔") || text.contains("schema")),
         "{text}"
     );
 }

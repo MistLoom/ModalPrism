@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 assembly = { path = "../../modalprism-collector/subsystems/assembly" }
+async-trait.workspace = true
 axum = { version = "0.8", features = ["multipart"] }
 config = { path = "../config" }
 dictionary = { path = "../dictionary" }
@@ -31,6 +32,7 @@ tower = { version = "0.5", features = ["util"] }
 tracing.workspace = true
 ulid.workspace = true
 url.workspace = true
+wire.workspace = true
 workflow = { path = "../workflow" }
 
 [dev-dependencies]

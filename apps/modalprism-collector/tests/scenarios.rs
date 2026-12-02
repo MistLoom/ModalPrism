@@ -76,7 +76,7 @@ async fn wait_http(base: &str) {
 struct Boot {
     base: String,
     running: modalprism_collector::Running,
-    http: reqwest::Client,
+    http: TestHttp,
     // 临时目录必须活到测试结束，否则运行中的实例会被抽走文件。
     _data: tempfile::TempDir,
     _config: tempfile::TempDir,
@@ -94,7 +94,7 @@ async fn boot() -> Boot {
     Boot {
         base,
         running,
-        http: reqwest::Client::new(),
+        http: TestHttp::new(),
         _data: data,
         _config: config,
     }
@@ -143,13 +143,53 @@ async fn seed_source(running: &modalprism_collector::Running, name: &str) -> Str
     "probe-feed".to_string()
 }
 
-async fn get_json(http: &reqwest::Client, url: &str) -> (u16, Value) {
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 阶段 01 契约：写请求必须携带 Idempotency-Key 与 X-Request-Id。
+/// 每次写请求自动生成唯一双头；显式 `.header` 调用会覆盖默认值。
+#[derive(Clone)]
+struct TestHttp(reqwest::Client);
+
+impl TestHttp {
+    fn new() -> Self {
+        TestHttp(reqwest::Client::new())
+    }
+    fn stamp(&self, rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let n = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+        rb.header("idempotency-key", format!("test-key-{n:04}"))
+            .header("x-request-id", format!("test-req-{n:04}"))
+    }
+    fn get(&self, url: impl reqwest::IntoUrl) -> reqwest::RequestBuilder {
+        self.0.get(url)
+    }
+    fn post(&self, url: impl reqwest::IntoUrl) -> reqwest::RequestBuilder {
+        self.stamp(self.0.post(url))
+    }
+    /// 显式指定幂等键的写请求，X-Request-Id 自动生成。
+    fn post_keyed(&self, url: impl reqwest::IntoUrl, key: &str) -> reqwest::RequestBuilder {
+        let n = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+        self.0
+            .post(url)
+            .header("idempotency-key", key)
+            .header("x-request-id", format!("test-req-{n:04}"))
+    }
+    fn patch(&self, url: impl reqwest::IntoUrl) -> reqwest::RequestBuilder {
+        self.stamp(self.0.patch(url))
+    }
+    fn delete(&self, url: impl reqwest::IntoUrl) -> reqwest::RequestBuilder {
+        self.stamp(self.0.delete(url))
+    }
+}
+
+async fn get_json(http: &TestHttp, url: &str) -> (u16, Value) {
     let response = http.get(url).send().await.unwrap();
     let status = response.status().as_u16();
     (status, response.json().await.unwrap())
 }
 
-async fn post_json(http: &reqwest::Client, url: &str, body: &Value) -> (u16, Value) {
+async fn post_json(http: &TestHttp, url: &str, body: &Value) -> (u16, Value) {
     let response = http.post(url).json(body).send().await.unwrap();
     let status = response.status().as_u16();
     (status, response.json().await.unwrap())
@@ -166,9 +206,11 @@ async fn apply_setting(boot: &Boot, key: &str, value: Value) {
     let etag = response.headers()["etag"].to_str().unwrap().to_string();
     let response = boot
         .http
-        .post(format!("{}/api/v1/settings/apply", boot.base))
+        .post_keyed(
+            format!("{}/api/v1/settings/apply", boot.base),
+            &format!("scenario-{key}-{value}"),
+        )
         .header("if-match", &etag)
-        .header("idempotency-key", format!("scenario-{key}-{value}"))
         .json(&json!({"changes": {key: value}, "reason": "场景测试"}))
         .send()
         .await
@@ -300,9 +342,8 @@ async fn a1_project_isolation_and_sharing() {
     // 共享可见性：在默认项目下新建一个共享信源（创建即写入 project/shared）。
     let response = boot
         .http
-        .post(format!("{}/api/v1/catalog/sources", boot.base))
+        .post_keyed(format!("{}/api/v1/catalog/sources", boot.base), "a1-shared-src")
         .header("x-project-id", &default_id)
-        .header("idempotency-key", "a1-shared-src")
         .json(&json!({
             "name": "共享信源",
             "accessMethodId": "rss",
@@ -371,9 +412,8 @@ async fn a1_project_isolation_and_sharing() {
     let isolation_strategy_slug = isolation_strategy["slug"].as_str().unwrap().to_string();
     let response = boot
         .http
-        .post(format!("{}/api/v1/collection/plans", boot.base))
+        .post_keyed(format!("{}/api/v1/collection/plans", boot.base), "a1-plan-isolation")
         .header("x-project-id", &default_id)
-        .header("idempotency-key", "a1-plan-isolation")
         .json(&json!({
             "name": "隔离计划",
             "strategy": isolation_strategy_slug
@@ -418,9 +458,8 @@ async fn a1_project_isolation_and_sharing() {
 
     let response = boot
         .http
-        .post(format!("{}/api/v1/collection/plans", boot.base))
+        .post_keyed(format!("{}/api/v1/collection/plans", boot.base), "a1-plan-cross-project")
         .header("x-project-id", &other_id)
-        .header("idempotency-key", "a1-plan-cross-project")
         .json(&json!({
             "name": "越权计划",
             "strategy": "demo",
@@ -714,7 +753,7 @@ async fn a9_parse_negative_paths() {
     .unwrap();
     let base = format!("http://{}", running.http());
     wait_http(&base).await;
-    let http = reqwest::Client::new();
+    let http = TestHttp::new();
 
     let (status, error) = post_json(&http, &format!("{base}/api/v1/parse"), &json!({})).await;
     assert_eq!(status, 400, "{error}");

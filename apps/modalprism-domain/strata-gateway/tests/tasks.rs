@@ -41,6 +41,11 @@ fn task(id: &str, locator: &str) -> AccessTask {
         batch_key: None,
         pipeline: None,
         vectorize: false,
+        single_locator: false,
+        track: strata_model::Track::Forward,
+        since: None,
+        until: None,
+        limit: None,
         generation: 1,
     }
 }

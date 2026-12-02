@@ -15,6 +15,45 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 阶段 01 契约：写请求必须携带 Idempotency-Key 与 X-Request-Id。
+/// 每次写请求自动生成唯一双头；显式 `.header` 调用会覆盖默认值（如重放/冲突用例）。
+struct TestHttp(reqwest::Client);
+
+impl TestHttp {
+    fn new() -> Self {
+        TestHttp(reqwest::Client::new())
+    }
+    fn stamp(&self, rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let n = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+        rb.header("idempotency-key", format!("test-key-{n:04}"))
+            .header("x-request-id", format!("test-req-{n:04}"))
+    }
+    fn get(&self, url: impl reqwest::IntoUrl) -> reqwest::RequestBuilder {
+        self.0.get(url)
+    }
+    fn post(&self, url: impl reqwest::IntoUrl) -> reqwest::RequestBuilder {
+        self.stamp(self.0.post(url))
+    }
+    /// 显式指定幂等键的写请求（重放/冲突等用例），X-Request-Id 自动生成。
+    fn post_keyed(&self, url: impl reqwest::IntoUrl, key: &str) -> reqwest::RequestBuilder {
+        let n = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+        self.0
+            .post(url)
+            .header("idempotency-key", key)
+            .header("x-request-id", format!("test-req-{n:04}"))
+    }
+    fn patch(&self, url: impl reqwest::IntoUrl) -> reqwest::RequestBuilder {
+        self.stamp(self.0.patch(url))
+    }
+    fn delete(&self, url: impl reqwest::IntoUrl) -> reqwest::RequestBuilder {
+        self.stamp(self.0.delete(url))
+    }
+}
+
 fn write(dir: &Path, rel: &str, body: &str) {
     let path = dir.join(rel);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -58,7 +97,7 @@ async fn wait_http(base: &str) {
     panic!("领域 API 未就绪");
 }
 
-async fn operation(http: &reqwest::Client, base: &str, id: &str) -> Value {
+async fn operation(http: &TestHttp, base: &str, id: &str) -> Value {
     for _ in 0..200 {
         let value: Value = http
             .get(format!("{base}/api/v1/operations/{id}"))
@@ -79,7 +118,7 @@ async fn operation(http: &reqwest::Client, base: &str, id: &str) -> Value {
     panic!("操作 {id} 未结束");
 }
 
-async fn accepted(http: &reqwest::Client, base: &str, response: reqwest::Response) -> Value {
+async fn accepted(http: &TestHttp, base: &str, response: reqwest::Response) -> Value {
     let status = response.status();
     let text = response.text().await.unwrap();
     assert_eq!(status, 202, "异步入口必须返回 202: {text}");
@@ -118,7 +157,7 @@ async fn domain_api_is_the_only_product_surface() {
         .unwrap();
     let base = format!("http://{}", running.http());
     wait_http(&base).await;
-    let http = reqwest::Client::new();
+    let http = TestHttp::new();
 
     // 状态与请求关联。
     let response = http
@@ -166,9 +205,8 @@ async fn domain_api_is_the_only_product_surface() {
     // 设置应用：If-Match + Idempotency-Key + Operation。
     let key = "test-settings-apply-1";
     let response = http
-        .post(format!("{base}/api/v1/settings/apply"))
+        .post_keyed(format!("{base}/api/v1/settings/apply"), key)
         .header("if-match", &etag)
-        .header("idempotency-key", key)
         .json(&json!({"changes": {"general.displayName": "Prism Test"}, "reason": "契约测试"}))
         .send()
         .await
@@ -188,18 +226,16 @@ async fn domain_api_is_the_only_product_surface() {
 
     // 相同幂等键与相同请求回放，不重复应用。
     let replay = http
-        .post(format!("{base}/api/v1/settings/apply"))
+        .post_keyed(format!("{base}/api/v1/settings/apply"), key)
         .header("if-match", &etag)
-        .header("idempotency-key", key)
         .json(&json!({"changes": {"general.displayName": "Prism Test"}, "reason": "契约测试"}))
         .send()
         .await
         .unwrap();
     assert!(replay.headers().get("idempotent-replayed").is_some());
     let conflict = http
-        .post(format!("{base}/api/v1/settings/apply"))
+        .post_keyed(format!("{base}/api/v1/settings/apply"), key)
         .header("if-match", &etag)
-        .header("idempotency-key", key)
         .json(&json!({"changes": {"general.displayName": "Another"}}))
         .send()
         .await
@@ -512,7 +548,7 @@ async fn maintenance_content_reset_physically_purges_storage() {
         .unwrap();
     let base = format!("http://{}", running.http());
     wait_http(&base).await;
-    let http = reqwest::Client::new();
+    let http = TestHttp::new();
 
     let changeset = ChangeSet {
         producer: Producer {
@@ -602,7 +638,7 @@ async fn factory_reset_rebuilds_settings_and_clears_user_data() {
         .unwrap();
     let base = format!("http://{}", running.http());
     wait_http(&base).await;
-    let http = reqwest::Client::new();
+    let http = TestHttp::new();
 
     let changeset = ChangeSet {
         producer: Producer {
@@ -721,7 +757,7 @@ async fn factory_reset_tolerates_retired_config_dirs() {
         .unwrap();
     let base = format!("http://{}", running.http());
     wait_http(&base).await;
-    let http = reqwest::Client::new();
+    let http = TestHttp::new();
 
     // 启动已完成退役（断言在 assembly 的 boot 用例里）；这里模拟旧版本又写回一份遗留文件，
     // 验证预演能提前看到它、执行后确实消失。
@@ -802,7 +838,7 @@ async fn unknown_paths_use_the_standard_error_shape() {
         .unwrap();
     let base = format!("http://{}", running.http());
     wait_http(&base).await;
-    let http = reqwest::Client::new();
+    let http = TestHttp::new();
     let response = http
         .get(format!(
             "{base}/api/v1/content/items/r_00000000000000000000000000"
@@ -831,7 +867,7 @@ async fn tool_plan_set_carries_plan_id_and_etag_without_unknown_field_rejection(
         .unwrap();
     let base = format!("http://{}", running.http());
     wait_http(&base).await;
-    let http = reqwest::Client::new();
+    let http = TestHttp::new();
     // 工具动词入口：POST /api/v1/tools/{verb}（ability/tool 的 forward 也打到这里）。
     let tool = |verb: &str| http.post(format!("{base}/api/v1/tools/{verb}"));
 
@@ -958,6 +994,116 @@ async fn tool_plan_set_carries_plan_id_and_etag_without_unknown_field_rejection(
     assert!(
         !response.status().is_success(),
         "行为字段已上收策略，计划上必须被拒绝"
+    );
+
+    running.shutdown().await.unwrap();
+}
+
+/// 阶段 01 收口：写请求双头必填、callerTaskId 原样带回、状态取值限定。
+#[tokio::test]
+async fn phase01_write_headers_caller_task_id_and_status_values() {
+    let data = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    config_dir(config.path());
+    let running = modalprism_collector::boot(data.path(), config.path(), binds())
+        .await
+        .unwrap();
+    let base = format!("http://{}", running.http());
+    wait_http(&base).await;
+    let http = TestHttp::new();
+
+    // 01-13：顶层 status 只能是 online / degraded / maintenance。
+    let response = http
+        .get(format!("{base}/api/v1/system/status"))
+        .send()
+        .await
+        .unwrap();
+    let status: Value = response.json().await.unwrap();
+    assert!(
+        matches!(
+            status["status"].as_str(),
+            Some("online") | Some("degraded") | Some("maintenance")
+        ),
+        "status 取值越界: {status}"
+    );
+
+    // 01-01：写请求缺 Idempotency-Key 不被当作有效写入（绕开包装器，显式不带幂等键）。
+    let body = json!({"sourceId": "demo", "mode": "normal", "callerTaskId": "task-abc-123"});
+    let response = http
+        .0
+        .post(format!("{base}/api/v1/collection/runs"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400, "缺幂等键的写请求必须被拒绝");
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["error"]["code"], "validationFailed", "{error}");
+
+    // 01-01：写请求缺 X-Request-Id 同样不被当作有效写入（绕开包装器，显式只带幂等键）。
+    let response = http
+        .0
+        .post(format!("{base}/api/v1/collection/runs"))
+        .header("idempotency-key", "phase01-key-0001")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400, "缺 X-Request-Id 的写请求必须被拒绝");
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["error"]["code"], "validationFailed", "{error}");
+
+    // 01-03 / 01-05：双头齐全的下达返回 202 + Location，callerTaskId 原样带回。
+    let response = http
+        .post_keyed(format!("{base}/api/v1/collection/runs"), "phase01-key-0002")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let location = response
+        .headers()
+        .get("location")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let text = response.text().await.unwrap();
+    assert_eq!(status, 202, "下达必须返回 202: {text}");
+    let operation: Value = serde_json::from_str(&text).unwrap();
+    let id = operation["operationId"].as_str().unwrap().to_string();
+    assert_eq!(
+        location.as_deref(),
+        Some(format!("/api/v1/operations/{id}").as_str()),
+        "必须给出可查询的 Location"
+    );
+    assert_eq!(
+        operation["callerTaskId"], "task-abc-123",
+        "callerTaskId 必须原样保存: {operation}"
+    );
+
+    let queried: Value = http
+        .get(format!("{base}/api/v1/operations/{id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        queried["callerTaskId"], "task-abc-123",
+        "执行查询必须原样带回 callerTaskId，不得改写为 operationId: {queried}"
+    );
+
+    // 01-02：同一幂等键重复下达不产生新的独立执行（原样重放同一执行）。
+    let replay = http
+        .post_keyed(format!("{base}/api/v1/collection/runs"), "phase01-key-0002")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let replay_id: Value = replay.json().await.unwrap();
+    assert_eq!(
+        replay_id["operationId"], id,
+        "同键同体重放必须返回同一执行: {replay_id}"
     );
 
     running.shutdown().await.unwrap();

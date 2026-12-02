@@ -230,6 +230,11 @@ async fn storage_roundtrip_matches_phase_exit() {
         batch_key: None,
         pipeline: None,
         vectorize: false,
+        single_locator: false,
+        track: strata_model::Track::Forward,
+        since: None,
+        until: None,
+        limit: None,
         generation: 1,
     };
     again.enqueue(std::slice::from_ref(&task)).await.unwrap();

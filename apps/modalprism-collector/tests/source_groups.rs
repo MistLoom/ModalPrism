@@ -56,7 +56,38 @@ async fn wait_http(base: &str) {
     panic!("领域 API 未就绪");
 }
 
-async fn operation(http: &reqwest::Client, base: &str, id: &str) -> Value {
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 阶段 01 契约：写请求必须携带 Idempotency-Key 与 X-Request-Id。
+/// 每次写请求自动生成唯一双头；显式 `.header` 调用会覆盖默认值。
+struct TestHttp(reqwest::Client);
+
+impl TestHttp {
+    fn new() -> Self {
+        TestHttp(reqwest::Client::new())
+    }
+    fn stamp(&self, rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let n = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+        rb.header("idempotency-key", format!("test-key-{n:04}"))
+            .header("x-request-id", format!("test-req-{n:04}"))
+    }
+    fn get(&self, url: impl reqwest::IntoUrl) -> reqwest::RequestBuilder {
+        self.0.get(url)
+    }
+    fn post(&self, url: impl reqwest::IntoUrl) -> reqwest::RequestBuilder {
+        self.stamp(self.0.post(url))
+    }
+    fn patch(&self, url: impl reqwest::IntoUrl) -> reqwest::RequestBuilder {
+        self.stamp(self.0.patch(url))
+    }
+    fn delete(&self, url: impl reqwest::IntoUrl) -> reqwest::RequestBuilder {
+        self.stamp(self.0.delete(url))
+    }
+}
+
+async fn operation(http: &TestHttp, base: &str, id: &str) -> Value {
     for _ in 0..200 {
         let value: Value = http
             .get(format!("{base}/api/v1/operations/{id}"))
@@ -77,7 +108,7 @@ async fn operation(http: &reqwest::Client, base: &str, id: &str) -> Value {
     panic!("操作 {id} 未结束");
 }
 
-async fn accepted(http: &reqwest::Client, base: &str, response: reqwest::Response) -> Value {
+async fn accepted(http: &TestHttp, base: &str, response: reqwest::Response) -> Value {
     let status = response.status();
     let text = response.text().await.unwrap();
     assert_eq!(status, 202, "异步入口必须返回 202: {text}");
@@ -161,7 +192,7 @@ async fn seed_sources(running: &modalprism_collector::Running) {
     }
 }
 
-async fn source_row(http: &reqwest::Client, base: &str, id: &str) -> Value {
+async fn source_row(http: &TestHttp, base: &str, id: &str) -> Value {
     let page: Value = http
         .get(format!("{base}/api/v1/catalog/sources?scope=all"))
         .send()
@@ -177,7 +208,7 @@ async fn source_row(http: &reqwest::Client, base: &str, id: &str) -> Value {
         .unwrap_or_else(|| panic!("缺少信源 {id}"))
 }
 
-async fn group_row(http: &reqwest::Client, base: &str, id: &str) -> Value {
+async fn group_row(http: &TestHttp, base: &str, id: &str) -> Value {
     let groups: Value = http
         .get(format!("{base}/api/v1/catalog/sourceGroups"))
         .send()
@@ -220,7 +251,7 @@ async fn factory_reset_keeps_builtin_groups_and_filing() {
         .unwrap();
     let base = format!("http://{}", running.http());
     wait_http(&base).await;
-    let http = reqwest::Client::new();
+    let http = TestHttp::new();
 
     // 启动即补齐：旧配置里内置信源一个归属都没有，按内置清单补上。
     assert_eq!(
@@ -271,7 +302,7 @@ async fn factory_reset_keeps_builtin_groups_and_filing() {
         .unwrap();
     let base = format!("http://{}", running.http());
     wait_http(&base).await;
-    let http = reqwest::Client::new();
+    let http = TestHttp::new();
     assert_eq!(
         source_row(&http, &base, "google-ai-blog").await["groupId"],
         json!("grp_builtin_ai_labs")
@@ -343,7 +374,7 @@ async fn source_groups_scope_sources_without_touching_type() {
     let base = format!("http://{}", running.http());
     wait_http(&base).await;
     seed_sources(&running).await;
-    let http = reqwest::Client::new();
+    let http = TestHttp::new();
 
     // 内置分类随启动种子化：七个领域分类固定在前，且不可删除。
     let groups: Value = http

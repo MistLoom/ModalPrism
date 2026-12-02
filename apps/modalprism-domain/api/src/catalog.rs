@@ -81,6 +81,49 @@ fn doc_has_binding_refs(value: &Value) -> bool {
     }
 }
 
+/// 按官方地址查现有信源，用于避免同一地址重复落地（阶段 10）。
+///
+/// 比较前做与采集侧一致的规范化：去掉首尾空白、统一小写主机名、去掉末尾斜杠。
+/// 不一致的规范化会让同一个地址写法不同就绕过去重。
+pub(crate) async fn source_by_endpoint(
+    state: &AppState,
+    endpoint: &str,
+) -> Result<Option<Value>, ApiError> {
+    let wanted = normalize_endpoint(endpoint);
+    if wanted.is_empty() {
+        return Ok(None);
+    }
+    let rows = source_rows(state).await?;
+    Ok(rows
+        .into_iter()
+        .find(|row| normalize_endpoint(row["endpoint"].as_str().unwrap_or_default()) == wanted))
+}
+
+/// 官方地址的规范化比较形态。
+fn normalize_endpoint(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        // 解析不了就按原文比较（去空白与末尾斜杠），至少不会因格式问题漏判。
+        // 路径与查询保留原样，与可解析分支的规范化形态一致。
+        return trimmed.trim_end_matches('/').to_string();
+    };
+    // 主机名大小写不敏感；路径与查询保留原样，避免把不同页面并成一条。
+    let host = parsed.host_str().unwrap_or_default().to_lowercase();
+    let port = parsed.port();
+    let path = parsed.path().trim_end_matches('/').to_string();
+    let query = parsed
+        .query()
+        .map(|value| format!("?{value}"))
+        .unwrap_or_default();
+    match port {
+        Some(port) => format!("{}://{}:{}{}{}", parsed.scheme(), host, port, path, query),
+        None => format!("{}://{}{}{}", parsed.scheme(), host, path, query),
+    }
+}
+
 pub(crate) async fn source_rows(state: &AppState) -> Result<Vec<Value>, ApiError> {
     let list = config::list(&state.config_dir)?;
     let statuses = state
@@ -550,6 +593,22 @@ async fn create_source(
         }
         slug = format!("{base}-{index}");
     }
+    // 阶段 10：同一官方地址不得重复新建信源。已有对应信源时应直接绑定复用，
+    // 而不是再建一条——两条同址信源会各自推进进度、各自采集，事后无法判断
+    // 哪一份才对，也让「同一信源只使用一套取数安排」无从保证。
+    if let Some(endpoint) = doc
+        .pointer("/access/locator/url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        && let Some(existing) = source_by_endpoint(&state, endpoint).await?
+    {
+        return Err(ApiError::conflict(format!(
+            "已存在同一官方地址的信源 {}（{}）；请直接绑定复用，不要重复新建",
+            existing["id"].as_str().unwrap_or_default(),
+            existing["name"].as_str().unwrap_or_default()
+        )));
+    }
     let saved = config::create(
         &state.config_dir,
         &options(),
@@ -877,6 +936,10 @@ pub async fn execute_source_probe(
             Some(strata_model::QueueName::Free),
             false,
             locator,
+            false,
+            // 探测是只读试取，不推进任何一套采集位置。
+            strata_model::Track::Forward,
+            assembly::TaskRange::default(),
         )
         .await
         .map_err(ApiError::from)?;

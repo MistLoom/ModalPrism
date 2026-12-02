@@ -22,6 +22,7 @@ members = [
     "apps/modalprism-domain/api",
     "apps/modalprism-domain/types",
     "apps/modalprism-domain/surface",
+    "apps/modalprism-domain/wire",
     "apps/modalprism-domain/workflow",
     "apps/modalprism-collector/subsystems/accessors",
     "apps/modalprism-collector/subsystems/accessors-builtin",
@@ -119,6 +120,7 @@ ability-plugin-host = { path = "abilitys/eco/plugin_host" }
 ability-claude-mod = { path = "abilitys/eco/claude_mod" }
 ability-dsh-plugin = { path = "abilitys/eco/dsh_plugin" }
 serde = { version = "1", features = ["derive"] }
+wire = { path = "apps/modalprism-domain/wire" }
 serde_json = "1"
 serde_yaml = "0.9"
 sha2 = "0.10"
@@ -132,6 +134,7 @@ humantime-serde = "1"
 bytes = "1"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
 tempfile = "3"
+fs4 = "0.13"
 tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 jsonschema = "0.59"
 notify = "8.2"

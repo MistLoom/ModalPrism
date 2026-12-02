@@ -4,7 +4,7 @@ import { createCollectionRun, getContent, listCollectionRuns, listContent, listP
 import { isHtmlBody } from "../lib/article";
 import { contentKindLabel, relative, stamp, statusTone } from "../lib/format";
 import { navigate } from "../lib/router";
-import type { CollectionRun, ContentDetail, ContentItem, Plan, Source } from "../lib/types";
+import type { CollectionRun, ContentDetail, SubjectInstance, Plan, Source } from "../lib/types";
 import { ArticleBody } from "./ArticleBody";
 import { IconHistory, IconRefresh } from "./icons";
 import { Card, Drawer, Empty, Loading, Problem, useUi } from "./ui";
@@ -46,7 +46,7 @@ export function RunsDrawer({
   const [error, setError] = useState<unknown>(null);
   const [loading, setLoading] = useState(true);
   const [active, setActive] = useState<string | null>(null);
-  const [produced, setProduced] = useState<Record<string, ContentItem[]>>({});
+  const [produced, setProduced] = useState<Record<string, SubjectInstance[]>>({});
   const [loadingItems, setLoadingItems] = useState(false);
   const [peek, setPeek] = useState<ContentDetail | null>(null);
   const [busy, setBusy] = useState(false);

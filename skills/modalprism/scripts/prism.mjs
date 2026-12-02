@@ -72,9 +72,14 @@ function need(value, hint) {
 }
 
 function post(path, payload) {
+  // 写请求必须同时带幂等键与请求编号（阶段 01 约定），服务端缺任一按 400 拒绝。
   return request(path, {
     method: "POST",
-    headers: { "content-type": "application/json", "idempotency-key": newKey() },
+    headers: {
+      "content-type": "application/json",
+      "idempotency-key": newKey(),
+      "x-request-id": `req_skill_${newKey()}`,
+    },
     body: JSON.stringify(payload),
   });
 }

@@ -23,6 +23,15 @@ pub struct LoadOptions {
     /// 额外配置根。其中的声明按同路径覆盖主目录，新路径追加。
     /// `from_process` 从 `MP_OVERLAY_DIR` 读取，多个目录以 `;` 分隔。
     pub extra_dirs: Vec<PathBuf>,
+    /// 声明写盘根。`None` 时写进主配置目录。
+    ///
+    /// 使用方把自己的声明放在独立配置根（`extra_dirs`）时，写盘也必须落到那个根：
+    /// 否则经界面新建、启停或改写会把声明写进主目录——对下游项目而言就是写进上游
+    /// 仓库，升级时被覆盖，且站点差异看起来像上游能力。
+    ///
+    /// 该根必须是 `extra_dirs` 之一：写进一个不被加载的目录等于「保存成功但不生效」，
+    /// 那比拒绝更糟。
+    pub write_dir: Option<PathBuf>,
     pub env: EnvSource,
     pub secrets: BTreeMap<String, String>,
 }
@@ -32,6 +41,7 @@ impl Default for LoadOptions {
         Self {
             overlay: None,
             extra_dirs: Vec::new(),
+            write_dir: None,
             env: EnvSource::Fixed(BTreeMap::new()),
             secrets: BTreeMap::new(),
         }
@@ -46,7 +56,7 @@ impl LoadOptions {
         }
     }
 
-    /// 进程环境的可测版本：环境名与叠加目录都从同一份变量表读出。
+    /// 进程环境的可测版本：环境名、叠加目录与写盘根从同一份变量表读出。
     fn from_vars(vars: &BTreeMap<String, String>) -> Self {
         Self {
             overlay: non_empty_var(vars.get("MP_OVERLAY")),
@@ -54,8 +64,37 @@ impl LoadOptions {
                 .get("MP_OVERLAY_DIR")
                 .map(|raw| split_dirs(raw))
                 .unwrap_or_default(),
+            write_dir: non_empty_var(vars.get("MP_WRITE_DIR")).map(PathBuf::from),
             ..Self::default()
         }
+    }
+
+    /// 声明应写进哪个配置根。
+    ///
+    /// 写盘根不是叠加目录之一时直接报错：那种配置下保存会成功，但加载器看不到它，
+    /// 表现为「保存了却没生效」，比拒绝更难排查。
+    pub fn write_root(&self, base: &Path) -> Result<PathBuf, String> {
+        let Some(root) = &self.write_dir else {
+            return Ok(base.to_path_buf());
+        };
+        if !self.extra_dirs.iter().any(|dir| same_dir(dir, root)) {
+            return Err(format!(
+                "写盘根 {} 不在叠加目录中：声明写进去不会被加载",
+                root.display()
+            ));
+        }
+        Ok(root.clone())
+    }
+}
+
+/// 两个目录是否指向同一处。写盘根与叠加目录常以相对/绝对两种写法给出。
+fn same_dir(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
     }
 }
 
@@ -1321,5 +1360,61 @@ mod tests {
         assert_eq!(dirs.len(), 2, "{dirs:?}");
         assert!(dirs[0].contains("outside"), "{dirs:?}");
         assert!(dirs[1].contains("other"), "{dirs:?}");
+    }
+
+    /// 写盘根从 `MP_WRITE_DIR` 读出；空白视为未设置。
+    #[test]
+    fn process_vars_read_the_write_directory() {
+        let options =
+            LoadOptions::from_vars(&vars([("MP_WRITE_DIR", " "), ("MP_OVERLAY_DIR", "")]));
+        assert!(options.write_dir.is_none(), "空白不是目录");
+
+        let options = LoadOptions::from_vars(&vars([
+            ("MP_WRITE_DIR", " D:/project/config "),
+            ("MP_OVERLAY_DIR", "D:/project/config"),
+        ]));
+        assert_eq!(
+            options
+                .write_dir
+                .as_deref()
+                .map(|p| p.to_string_lossy().to_string()),
+            Some("D:/project/config".to_string())
+        );
+    }
+
+    /// 未配置写盘根时写主配置目录：改造前的行为对不托管声明的部署保持不变。
+    #[test]
+    fn write_root_defaults_to_the_base_directory() {
+        let options = LoadOptions::default();
+        let base = std::path::Path::new("D:/base");
+        assert_eq!(options.write_root(base).unwrap(), base);
+    }
+
+    /// 写盘根必须是叠加目录之一：写进一个不被加载的目录等于「保存成功但不生效」。
+    #[test]
+    fn write_root_outside_overlay_is_rejected() {
+        let options = LoadOptions {
+            extra_dirs: vec![std::path::PathBuf::from("D:/project/config")],
+            write_dir: Some(std::path::PathBuf::from("D:/elsewhere")),
+            ..LoadOptions::default()
+        };
+        let error = options
+            .write_root(std::path::Path::new("D:/base"))
+            .expect_err("不在叠加目录中应拒绝");
+        assert!(error.contains("不会被加载"), "{error}");
+    }
+
+    /// 写盘根与叠加目录同一处时通过；目录未创建也按字面比较成立。
+    #[test]
+    fn write_root_accepts_the_overlay_directory() {
+        let options = LoadOptions {
+            extra_dirs: vec![std::path::PathBuf::from("D:/project/config")],
+            write_dir: Some(std::path::PathBuf::from("D:/project/config")),
+            ..LoadOptions::default()
+        };
+        let root = options
+            .write_root(std::path::Path::new("D:/base"))
+            .expect("写盘根应可用");
+        assert_eq!(root, std::path::PathBuf::from("D:/project/config"));
     }
 }

@@ -127,6 +127,11 @@ async fn enqueue_task(gateway: &Gateway, id: &str) {
             batch_key: None,
             pipeline: None,
             vectorize: false,
+            single_locator: false,
+            track: strata_model::Track::Forward,
+            since: None,
+            until: None,
+            limit: None,
             generation: 1,
         }])
         .await

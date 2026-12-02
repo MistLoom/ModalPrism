@@ -941,7 +941,10 @@ fn validate_extra(extra: &Value) -> Result<(), AdapterError> {
         if !valid_name {
             return Err(AdapterError::config(format!("extra 字段名无效: {key}")));
         }
-        if EXTRA_RESERVED.iter().any(|reserved| reserved == &key.as_str()) {
+        if EXTRA_RESERVED
+            .iter()
+            .any(|reserved| reserved == &key.as_str())
+        {
             return Err(AdapterError::config(format!(
                 "extra 不得使用固定槽位名: {key}"
             )));
@@ -951,7 +954,7 @@ fn validate_extra(extra: &Value) -> Result<(), AdapterError> {
             _ => {
                 return Err(AdapterError::config(format!(
                     "extra.{key} 必须是非空 JSON 路径"
-                )))
+                )));
             }
         }
     }

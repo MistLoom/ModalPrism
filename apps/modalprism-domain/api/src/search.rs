@@ -40,10 +40,7 @@ pub fn new_search_id() -> String {
 }
 
 /// 保存完整结果集并返回记录（含 searchId）；调用方把 searchId 回填进自己的响应。
-pub fn save_search_record(
-    data_dir: &std::path::Path,
-    result: &Value,
-) -> Result<Value, String> {
+pub fn save_search_record(data_dir: &std::path::Path, result: &Value) -> Result<Value, String> {
     let search_id = new_search_id();
     let saved_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -61,7 +58,8 @@ pub fn save_search_record(
         .map_err(|error| format!("建检索记录目录失败: {error}"))?;
     std::fs::write(
         &path,
-        serde_json::to_vec_pretty(&record).map_err(|error| format!("序列化检索记录失败: {error}"))?,
+        serde_json::to_vec_pretty(&record)
+            .map_err(|error| format!("序列化检索记录失败: {error}"))?,
     )
     .map_err(|error| format!("写检索记录失败: {error}"))?;
     Ok(record)
@@ -200,7 +198,10 @@ async fn save_platforms(
     let mut next = Vec::new();
     for item in items {
         let engine = item["engine"].as_str().unwrap_or_default();
-        if !known.iter().any(|entry| entry["id"].as_str() == Some(engine)) {
+        if !known
+            .iter()
+            .any(|entry| entry["id"].as_str() == Some(engine))
+        {
             return Err(ApiError::validation(
                 "items",
                 "unknown",
@@ -208,7 +209,11 @@ async fn save_platforms(
             ));
         }
         if !item["enabled"].is_boolean() {
-            return Err(ApiError::validation("items", "type", "enabled 必须是布尔值"));
+            return Err(ApiError::validation(
+                "items",
+                "type",
+                "enabled 必须是布尔值",
+            ));
         }
         next.push(json!({
             "engine": engine,
@@ -315,7 +320,10 @@ async fn run_search(
 /// 搜索的可复用入口：工具面的 `tool.search` 与 `POST /search` 走同一实现。
 pub(crate) async fn search_value(state: &Shared, body: Value) -> Result<Value, ApiError> {
     let map = util::object(&body)?;
-    util::unknown(map, &["query", "engine", "projectId", "limit", "scope", "persist"])?;
+    util::unknown(
+        map,
+        &["query", "engine", "projectId", "limit", "scope", "persist"],
+    )?;
     let query = util::text(map, "query")?.trim().to_string();
     if query.is_empty() {
         return Err(ApiError::validation("query", "required", "关键词不能为空"));

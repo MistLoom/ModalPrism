@@ -51,9 +51,9 @@ impl ContentProcessor for TextFilter {
         let min_length = object
             .and_then(|object| object.get("minLength"))
             .map(|value| {
-                value.as_u64().ok_or_else(|| {
-                    AdapterError::config("text-filter 的 minLength 必须是非负整数")
-                })
+                value
+                    .as_u64()
+                    .ok_or_else(|| AdapterError::config("text-filter 的 minLength 必须是非负整数"))
             })
             .transpose()?;
         let keywords: Vec<String> = object
@@ -73,13 +73,11 @@ impl ContentProcessor for TextFilter {
             .lines()
             .filter(|line| {
                 line.chars().count() >= min_length as usize
-                    && !keywords
-                        .iter()
-                        .any(|keyword| {
-                            !keyword.is_empty()
-                                && crate::textutil::find_ascii_ci(line.as_bytes(), keyword.as_bytes())
-                                    .is_some()
-                        })
+                    && !keywords.iter().any(|keyword| {
+                        !keyword.is_empty()
+                            && crate::textutil::find_ascii_ci(line.as_bytes(), keyword.as_bytes())
+                                .is_some()
+                    })
             })
             .collect();
         if kept.is_empty() {
@@ -130,8 +128,7 @@ impl Memo {
 
 /// 处理器通过判定：该（组件、版本、输入单元、有效参数）组合是否已有成功产出。
 fn already_done(memo: &Memo, id: &str, version: &str, unit: &Value, spec: &Value) -> bool {
-    memo.successes
-        .contains(&Memo::key(id, version, unit, spec))
+    memo.successes.contains(&Memo::key(id, version, unit, spec))
 }
 
 /// 处理器通过：对数据面里的每个文本片段应用每个挂载，返回追加的派生 `PutFacet`。
@@ -161,9 +158,8 @@ pub fn apply(
             "text": text,
         });
         for mount in mounts {
-            let processor = builtin(&mount.id).ok_or_else(|| {
-                AdapterError::config(format!("未知内容处理器: {}", mount.id))
-            })?;
+            let processor = builtin(&mount.id)
+                .ok_or_else(|| AdapterError::config(format!("未知内容处理器: {}", mount.id)))?;
             let meta = processor.meta();
             if already_done(memo, meta.id, meta.version, &unit, &mount.spec) {
                 // 已有成功产出：跳过并视为成功。
@@ -198,10 +194,7 @@ pub fn apply(
 
 /// 派生片段种类：spec 里 `kind`（默认 `text`）。
 fn derived_kind(spec: &Value) -> Result<FacetKind, AdapterError> {
-    let raw = spec
-        .get("kind")
-        .and_then(Value::as_str)
-        .unwrap_or("text");
+    let raw = spec.get("kind").and_then(Value::as_str).unwrap_or("text");
     FacetKind::parse(raw).map_err(|_| AdapterError::config(format!("未知 facet 种类: {raw}")))
 }
 
@@ -225,8 +218,11 @@ fn lineage_of(op: &Op, spec: &Value) -> strata_model::LineageInput {
 /// 产出识别文本。返回 `None` 表示没有识别到文字（按"成功且无产出"结算）。
 /// 跨平台契约：Linux / macOS / Windows 走同一接口，引擎实现不依赖条件编译。
 pub trait OcrEngine: Send + Sync {
-    fn recognize(&self, image_path: &std::path::Path, language: Option<&str>)
-        -> Result<Option<String>, AdapterError>;
+    fn recognize(
+        &self,
+        image_path: &std::path::Path,
+        language: Option<&str>,
+    ) -> Result<Option<String>, AdapterError>;
 }
 
 /// Tesseract 引擎（开源，三大桌面平台安装方式一致：`tesseract <image> stdout`）。
@@ -258,9 +254,10 @@ impl TesseractOcr {
         engine.psm = match spec.get("psm") {
             None | Some(Value::Null) => None,
             Some(value) => Some(
-                value.as_u64().ok_or_else(|| {
-                    AdapterError::config("ocr 的 psm 必须是非负整数")
-                })? as u32,
+                value
+                    .as_u64()
+                    .ok_or_else(|| AdapterError::config("ocr 的 psm 必须是非负整数"))?
+                    as u32,
             ),
         };
         Ok(engine)
@@ -456,14 +453,19 @@ mod tests {
     #[test]
     fn text_filter_drops_keyword_and_short_lines() {
         let out = TextFilter
-            .process("广告推销忽略\n正文第一行\n短\n正文第二行", &spec(3, &["广告"]))
+            .process(
+                "广告推销忽略\n正文第一行\n短\n正文第二行",
+                &spec(3, &["广告"]),
+            )
             .unwrap();
         assert_eq!(out.as_deref(), Some("正文第一行\n正文第二行"));
     }
 
     #[test]
     fn text_filter_empty_output_is_none() {
-        let out = TextFilter.process("广告\n推销", &spec(0, &["广告", "推销"])).unwrap();
+        let out = TextFilter
+            .process("广告\n推销", &spec(0, &["广告", "推销"]))
+            .unwrap();
         assert_eq!(out, None);
     }
 
@@ -471,7 +473,9 @@ mod tests {
     fn text_filter_rejects_bad_spec() {
         let error = TextFilter.process("abc", &json!("nope")).unwrap_err();
         assert!(error.to_string().contains("必须是对象"), "{error}");
-        let error = TextFilter.process("abc", &json!({"minLength": -1})).unwrap_err();
+        let error = TextFilter
+            .process("abc", &json!({"minLength": -1}))
+            .unwrap_err();
         assert!(error.to_string().contains("minLength"), "{error}");
     }
 
@@ -624,9 +628,7 @@ mod tests {
     }
 
     /// 引擎工厂助手：`apply_ocr` 按挂载构造引擎，桩测试用同一模式填充。
-    fn fake_factory(
-        mode: FakeMode,
-    ) -> impl Fn(&Mount) -> Box<dyn OcrEngine> {
+    fn fake_factory(mode: FakeMode) -> impl Fn(&Mount) -> Box<dyn OcrEngine> {
         move |_mount| Box::new(FakeOcr { mode })
     }
 
@@ -690,14 +692,16 @@ mod tests {
         assert_eq!(derived.len(), 1);
         // 原始 op 原样保留，派生只追加。
         assert_eq!(ops.len(), 1);
-        let Op::PutFacet {
-            variant, body, ..
-        } = &derived[0]
-        else {
+        let Op::PutFacet { variant, body, .. } = &derived[0] else {
             panic!("派生必须是 PutFacet");
         };
         assert_eq!(variant.as_deref(), Some("ocr"));
-        assert_eq!(*body, Body::Text { text: "识别出的文字".into() });
+        assert_eq!(
+            *body,
+            Body::Text {
+                text: "识别出的文字".into()
+            }
+        );
         let (Op::PutFacet { target: source, .. }, Op::PutFacet { target: out, .. }) =
             (&ops[0], &derived[0])
         else {
@@ -815,17 +819,20 @@ mod tests {
         let mut memo = Memo::new();
         let ops = vec![staged_image("f".repeat(64).as_str(), Some("image/png"))];
         let broken = fake_factory(FakeMode::Fail);
-        assert!(apply_ocr(&ops, &[ocr_mount(None)], &mut memo, &broken, &resolver(true)).is_err());
+        assert!(
+            apply_ocr(
+                &ops,
+                &[ocr_mount(None)],
+                &mut memo,
+                &broken,
+                &resolver(true)
+            )
+            .is_err()
+        );
         // 失败不得导致跳过：随后的有效引擎仍处理该单元。
         let good = fake_factory(FakeMode::Text("重试成功"));
-        let (derived, processed) = apply_ocr(
-            &ops,
-            &[ocr_mount(None)],
-            &mut memo,
-            &good,
-            &resolver(true),
-        )
-        .unwrap();
+        let (derived, processed) =
+            apply_ocr(&ops, &[ocr_mount(None)], &mut memo, &good, &resolver(true)).unwrap();
         assert_eq!(processed, 1);
         assert_eq!(derived.len(), 1);
     }
@@ -926,8 +933,9 @@ mod tests {
 
     #[test]
     fn tesseract_engine_is_built_from_spec() {
-        let engine = TesseractOcr::from_spec(&json!({"program": "/usr/local/bin/tesseract", "psm": 6}))
-            .unwrap();
+        let engine =
+            TesseractOcr::from_spec(&json!({"program": "/usr/local/bin/tesseract", "psm": 6}))
+                .unwrap();
         assert_eq!(
             tesseract_args(std::path::Path::new("i.png"), None, engine.psm),
             vec![
@@ -981,7 +989,9 @@ mod tests {
 
         // 有输出：stdout 文本 trim 后返回。
         let engine = TesseractOcr::new(
-            stub(dir.path(), "echo  图中文字 ").to_string_lossy().into_owned(),
+            stub(dir.path(), "echo  图中文字 ")
+                .to_string_lossy()
+                .into_owned(),
         );
         assert_eq!(
             engine.recognize(&image, None).unwrap(),
@@ -997,11 +1007,15 @@ mod tests {
         // 退出码非 0：明确失败，带 stderr。
         #[cfg(windows)]
         let failing = TesseractOcr::new(
-            stub(dir.path(), "echo read error 1>&2\r\nexit /b 1").to_string_lossy().into_owned(),
+            stub(dir.path(), "echo read error 1>&2\r\nexit /b 1")
+                .to_string_lossy()
+                .into_owned(),
         );
         #[cfg(not(windows))]
         let failing = TesseractOcr::new(
-            stub(dir.path(), "echo read error >&2\nexit 1").to_string_lossy().into_owned(),
+            stub(dir.path(), "echo read error >&2\nexit 1")
+                .to_string_lossy()
+                .into_owned(),
         );
         let error = failing.recognize(&image, None).unwrap_err();
         assert!(error.to_string().contains("OCR 识别失败"), "{error}");

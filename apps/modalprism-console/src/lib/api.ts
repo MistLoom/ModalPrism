@@ -5,7 +5,7 @@ import type {
   ContentDetail,
   ContentFacetBody,
   ContentFacetSummary,
-  ContentItem,
+  SubjectInstance,
   DeliveryChannel,
   DeliveryEndpoint,
   DeliveryRecord,
@@ -80,8 +80,11 @@ export class ApiError extends Error {
 
 interface CallOptions {
   etag?: string;
+  /**
+   * 显式指定幂等键：同一次下达的重试必须复用同一个键，否则服务端会当成另一次写入。
+   * 缺省时每次调用生成新键。
+   */
   idempotencyKey?: string;
-  noIdempotency?: boolean;
   /** 指定项目上下文，用于跨项目只读预览（项目页各卡片统计）；缺省跟随顶栏当前项目。 */
   projectId?: string | null;
 }
@@ -94,6 +97,9 @@ export interface Meta<T> {
 function key(): string {
   return crypto.randomUUID();
 }
+
+/// 只读方法：不要求写请求双头，也不进服务端的重放缓存。
+const READ_ONLY_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
 async function call<T>(method: string, path: string, body?: unknown, options: CallOptions = {}): Promise<T> {
   const { data } = await callWithMeta<T>(method, path, body, options);
@@ -111,8 +117,10 @@ async function callWithMeta<T>(method: string, path: string, body?: unknown, opt
     headers["content-type"] = "application/json";
     payload = JSON.stringify(body);
   }
-  if (!options.noIdempotency && method !== "GET") {
+  if (!READ_ONLY_METHODS.has(method)) {
+    // 写请求必须同时带幂等键与请求编号（阶段 01 约定），服务端缺任一按 400 拒绝。
     headers["idempotency-key"] = options.idempotencyKey ?? key();
+    headers["x-request-id"] = `req_console_${key()}`;
   }
   if (options.etag) {
     headers["if-match"] = options.etag;
@@ -211,9 +219,9 @@ export const disableSource = (id: string, etag: string) =>
 export const probeSource = (id: string, locator?: string) =>
   call<Operation>("POST", `/catalog/sources/${encodeURIComponent(id)}/probe`, { locator, persistResult: false });
 export const shareSource = (id: string) =>
-  call<Source>("POST", `/catalog/sources/${encodeURIComponent(id)}/share`, {}, { noIdempotency: true });
+  call<Source>("POST", `/catalog/sources/${encodeURIComponent(id)}/share`, {});
 export const unshareSource = (id: string) =>
-  call<Source>("POST", `/catalog/sources/${encodeURIComponent(id)}/unshare`, {}, { noIdempotency: true });
+  call<Source>("POST", `/catalog/sources/${encodeURIComponent(id)}/unshare`, {});
 export const listAccessMethods = () => call<ListResponse<NamedResource>>("GET", "/catalog/accessMethods?limit=200");
 export const listSourceTypes = () => call<ListResponse<SourceTypeRecord>>("GET", "/catalog/sourceTypes?limit=200");
 export const listSourceGroups = (params: { scope?: string } = {}) =>
@@ -276,17 +284,21 @@ export const listContent = (
   params: { limit?: number; cursor?: string; offset?: number; query?: string; sourceId?: string; sourceType?: string; status?: string; projectId?: string } = {},
 ) => {
   const { projectId, ...rest } = params;
-  return call<ListResponse<ContentItem>>("GET", `/content/items${query(rest)}`, undefined, { projectId });
+  return call<ListResponse<SubjectInstance>>("GET", `/content/items${query(rest)}`, undefined, { projectId });
 };
 export const getContent = (id: string) => callWithMeta<ContentDetail>("GET", `/content/items/${encodeURIComponent(id)}`);
 export const patchContent = (id: string, patch: { tags?: string[]; title?: string }, etag: string) =>
-  call<ContentItem>("PATCH", `/content/items/${encodeURIComponent(id)}`, patch, { etag });
+  call<SubjectInstance>("PATCH", `/content/items/${encodeURIComponent(id)}`, patch, { etag });
 export const deleteContent = (id: string, etag: string) =>
   call<Operation>("DELETE", `/content/items/${encodeURIComponent(id)}`, undefined, { etag });
 export const batchContent = (input: { ids: string[]; action: string; tags?: string[] }) =>
   call<Operation>("POST", "/content/items/batch", input);
 export const contentPurge = (input: { source?: string; before?: string; after?: string; dryRun?: boolean }) =>
   call<{ matched: number; deleted: number; truncated: boolean; dryRun: boolean }>("POST", "/content/items/purge", input);
+
+/** 对已保存原文重新识别：结果以新版本落库并可选送达，不改动采集位置。 */
+export const processContent = (input: { contentIds: string[]; callerTaskId?: string; ingestUrl?: string }) =>
+  call<Operation>("POST", "/content/process", input);
 export const listContentVersions = (id: string, params: { limit?: number; cursor?: string } = {}) =>
   call<ListResponse<Record<string, unknown>>>("GET", `/content/items/${encodeURIComponent(id)}/versions${query(params)}`);
 export const contentLineage = (id: string) =>
@@ -555,9 +567,9 @@ export const listProjectResources = (id: string, kind?: string) => {
   );
 };
 export const bindProjectResource = (id: string, kind: string, resourceId: string) =>
-  call<void>("POST", `/projects/${encodeURIComponent(id)}/resources`, { kind, id: resourceId }, { noIdempotency: true });
+  call<void>("POST", `/projects/${encodeURIComponent(id)}/resources`, { kind, id: resourceId });
 export const unbindProjectResource = (id: string, kind: string, resourceId: string) =>
-  call<void>("DELETE", `/projects/${encodeURIComponent(id)}/resources/${encodeURIComponent(kind)}/${encodeURIComponent(resourceId)}`, undefined, { noIdempotency: true });
+  call<void>("DELETE", `/projects/${encodeURIComponent(id)}/resources/${encodeURIComponent(kind)}/${encodeURIComponent(resourceId)}`);
 
 // wizard（只读起步清单，实时计算，不再阻塞任何操作）
 export const getWizard = (id: string) => call<WizardDoc>("GET", `/projects/${encodeURIComponent(id)}/wizard`);
@@ -565,11 +577,11 @@ export const getWizard = (id: string) => call<WizardDoc>("GET", `/projects/${enc
 // search / surface
 export const listSearchEngines = () => call<ListResponse<SearchEngine>>("GET", "/search/engines");
 export const runSearch = (input: { query: string; engine?: string; projectId?: string; limit?: number }) =>
-  call<SearchResult>("POST", "/search", input, { noIdempotency: true });
+  call<SearchResult>("POST", "/search", input, {});
 export const fetchUrl = (url: string, maxBytes?: number) =>
-  call<FetchResult>("POST", "/fetch", { url, maxBytes }, { noIdempotency: true });
+  call<FetchResult>("POST", "/fetch", { url, maxBytes }, {});
 export const parseInput = (input: { text?: string; url?: string; selectors?: string[] }) =>
-  call<Record<string, unknown>>("POST", "/parse", input, { noIdempotency: true });
+  call<Record<string, unknown>>("POST", "/parse", input, {});
 export const getPreconditions = (scope?: string) => {
   const params = { scope };
   return call<PreconditionReport>("GET", `/preconditions${query(params)}`);

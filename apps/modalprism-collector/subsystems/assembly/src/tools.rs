@@ -14,11 +14,10 @@ use adapters::{
 };
 use base64::Engine;
 use bytes::Bytes;
-use strata_model::{
-    ApplyOpts, FacetKind, IdentityKey, Locator, Op, PartId, PartRole, Producer, SourceId,
-    Timestamp,
-};
 use serde_json::{Map, Value, json};
+use strata_model::{
+    ApplyOpts, FacetKind, IdentityKey, Locator, Op, PartId, PartRole, Producer, SourceId, Timestamp,
+};
 
 use crate::{Error, Services};
 
@@ -133,8 +132,7 @@ impl OnceRequest {
         };
 
         let (input, media_type, locator) = if let Some(url) = url {
-            let parsed = url::Url::parse(url)
-                .map_err(|_| Error::new("url 无法解析"))?;
+            let parsed = url::Url::parse(url).map_err(|_| Error::new("url 无法解析"))?;
             if parsed.scheme() != "http" && parsed.scheme() != "https" {
                 return Err(Error::new("仅支持 http/https"));
             }
@@ -148,7 +146,11 @@ impl OnceRequest {
             )
         } else if let Some(text) = text {
             (
-                text.as_bytes().iter().take(MAX_BYTES).copied().collect::<Vec<u8>>(),
+                text.as_bytes()
+                    .iter()
+                    .take(MAX_BYTES)
+                    .copied()
+                    .collect::<Vec<u8>>(),
                 args.get("mediaType")
                     .and_then(Value::as_str)
                     .unwrap_or("text/plain")
@@ -211,11 +213,11 @@ pub async fn once(services: &Arc<Services>, request: OnceRequest) -> Result<Valu
         ("content", Mode::Store) | (_, Mode::Store) => "adapter/smart-content",
         _ => "adapter/smart-discover",
     };
-    let pipeline = request.pipeline.clone().unwrap_or_else(|| {
-        json!([{ "run": [adapter] }])
-    });
-    let rules = parse_pipeline(&pipeline)
-        .map_err(|error| Error::new(error.to_string()))?;
+    let pipeline = request
+        .pipeline
+        .clone()
+        .unwrap_or_else(|| json!([{ "run": [adapter] }]));
+    let rules = parse_pipeline(&pipeline).map_err(|error| Error::new(error.to_string()))?;
     let media = request.media_type.clone();
     let parts = vec![PartBytes {
         part_id: PartId::new("body").map_err(|error| Error::new(error.to_string()))?,
@@ -225,8 +227,8 @@ pub async fn once(services: &Arc<Services>, request: OnceRequest) -> Result<Valu
         bytes: Bytes::from(request.input.clone()),
         facet: None,
     }];
-    let source = SourceId::new(request.source_id.as_str())
-        .map_err(|error| Error::new(error.to_string()))?;
+    let source =
+        SourceId::new(request.source_id.as_str()).map_err(|error| Error::new(error.to_string()))?;
     let detector = if prism_ready {
         DetectorChoice::Prism
     } else {
@@ -480,10 +482,7 @@ fn summarize(ops: &[Op]) -> Vec<Value> {
             continue;
         };
         let kind_text = kind.as_str().to_string();
-        if matches!(
-            kind,
-            FacetKind::Embedding
-        ) {
+        if matches!(kind, FacetKind::Embedding) {
             continue;
         }
         let size = match body {

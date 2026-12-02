@@ -93,12 +93,13 @@ impl Boot {
         body["items"].as_array().is_some_and(|items| !items.is_empty())
     }
 
-    /// 廉价计数：直接读 total 字段（受 COUNT_CAP=5000 截断，仅小阈值用）。
+    /// 廉价计数：显式要求精确 total（受 COUNT_CAP=5000 截断，仅小阈值用）。
+    /// 列表缺省返回下界 total，这里必须带 withTotal 才能拿到真实计数。
     async fn total_capped(&self) -> usize {
         let body: Value = self
             .http
             .get(format!(
-                "{}/api/v1/content/items?limit=1&scope=all",
+                "{}/api/v1/content/items?limit=1&scope=all&withTotal=true",
                 self.base
             ))
             .send()

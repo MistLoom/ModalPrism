@@ -60,12 +60,20 @@ pub(crate) struct ListQuery {
 }
 
 /// 异步动作的统一入口：先落 Operation，再交给后台 worker。
+///
+/// 阶段 01 约定：action 中携带的使用方任务编号 `callerTaskId` 原样写入
+/// Operation 文档，执行查询按原值带回，不得改写成 operationId 等内部编号。
 pub async fn start(
     state: &Arc<AppState>,
     kind: &str,
     resource_refs: Vec<Value>,
     action: Value,
 ) -> Result<Value, ApiError> {
+    let caller_task_id = action
+        .get("callerTaskId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
     let operation = json!({
         "operationId": new_id("op"),
         "kind": kind,
@@ -74,6 +82,7 @@ pub async fn start(
         "cancellable": true,
         "retryable": false,
         "retryOf": Value::Null,
+        "callerTaskId": caller_task_id,
         "resourceRefs": resource_refs,
         "resultSummary": Value::Null,
         "errorSummary": Value::Null,
@@ -129,6 +138,9 @@ async fn run(state: Shared, id: String, action: Value) {
         "collection.run" => crate::collection::execute_run(&state, &id, &action).await,
         "content.batch" => crate::content::execute_batch(&state, &id, &action).await,
         "content.replay" => crate::content::execute_replay(&state, &id, &action).await,
+        // 重新识别：对已保存原文抽取、判定并送达。此前只创建操作、无人执行，
+        // 落到下面的「未知操作类型」——调用方拿到 202 却永远等不到结果。
+        "content.process" => crate::content::execute_process(&state, &id, &action).await,
         "delivery.manual" => crate::delivery::execute_manual(&state, &id, &action).await,
         "channel.test" => crate::channels::execute_channel_test(&state, &id, &action).await,
         "egressHost.reset" => crate::channels::execute_egress_reset(&state, &id, &action).await,
@@ -160,7 +172,16 @@ async fn run(state: Shared, id: String, action: Value) {
             } else {
                 "succeeded"
             };
-            finish(&state, &id, status, 1.0, Some(result.clone()), None, partial).await;
+            finish(
+                &state,
+                &id,
+                status,
+                1.0,
+                Some(result.clone()),
+                None,
+                partial,
+            )
+            .await;
             notify_finished(&state, &action, &kind, status, Some(&result), None).await;
         }
         Err(error) => {
@@ -171,16 +192,7 @@ async fn run(state: Shared, id: String, action: Value) {
                 .as_str()
                 .unwrap_or(&error.message)
                 .to_string();
-            finish(
-                &state,
-                &id,
-                "failed",
-                1.0,
-                None,
-                Some(summary),
-                retryable,
-            )
-            .await;
+            finish(&state, &id, "failed", 1.0, None, Some(summary), retryable).await;
             notify_finished(&state, &action, &kind, "failed", None, Some(message)).await;
         }
     }
@@ -1046,10 +1058,7 @@ async fn list_tasks(
             {
                 continue;
             }
-            if !visible(
-                doc.body["sourceId"].as_str(),
-                doc.body["project"].as_str(),
-            ) {
+            if !visible(doc.body["sourceId"].as_str(), doc.body["project"].as_str()) {
                 continue;
             }
             items.push(doc.body);
@@ -1122,7 +1131,7 @@ async fn batch_tasks(
     Json(body): Json<Value>,
 ) -> Result<Response, ApiError> {
     let map = util::object(&body)?;
-    util::unknown(map, &["ids", "action", "tags"])?;
+    util::unknown(map, &["ids", "action", "tags", "callerTaskId"])?;
     let ids = util::strings(map, "ids")?;
     if ids.is_empty() || ids.len() > 1000 {
         return Err(ApiError::validation(
@@ -1159,19 +1168,24 @@ async fn batch_tasks(
             return Err(ApiError::not_found(format!("任务 {id}")));
         }
     }
-    let action = util::text(map, "action")?;
-    if !matches!(action.as_str(), "cancel" | "retry" | "requeue" | "delete") {
+    let action_name = util::text(map, "action")?;
+    if !matches!(
+        action_name.as_str(),
+        "cancel" | "retry" | "requeue" | "delete"
+    ) {
         return Err(ApiError::validation(
             "action",
             "enum",
             "任务只支持 cancel、retry、requeue 或 delete",
         ));
     }
+    // 使用方任务编号：原样透传给 Operation，查询时按原值带回。
+    let caller_task_id = util::optional_text(map, "callerTaskId")?;
     let operation = start(
         &state,
         "tasks.batch",
         vec![json!({"kind": "taskBatch", "id": new_id("batch")})],
-        json!({"kind": "tasks.batch", "ids": ids, "action": action}),
+        json!({"kind": "tasks.batch", "ids": ids, "action": action_name, "callerTaskId": caller_task_id}),
     )
     .await?;
     Ok(accepted(&operation))

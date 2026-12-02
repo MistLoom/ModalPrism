@@ -119,7 +119,11 @@ impl Registry {
 
     /// 已登记的适配器 id（搜索与内容合一）。配置侧的声明清单要与这一份对齐。
     pub fn adapter_ids(&self) -> Vec<String> {
-        self.search.keys().chain(self.content.keys()).cloned().collect()
+        self.search
+            .keys()
+            .chain(self.content.keys())
+            .cloned()
+            .collect()
     }
 }
 

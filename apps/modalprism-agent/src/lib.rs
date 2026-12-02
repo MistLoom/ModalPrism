@@ -204,16 +204,22 @@ fn tool_provider() -> Arc<dyn ability_support::AbilityProvider> {
 }
 
 /// 工具调用 → 本机回环领域 API 的 HTTP 转发。
+///
+/// 写方法与 CLI、工具面同源：双头与服务令牌按 `wire` 补齐，避免只读进程成为
+/// 一条绕过协议约定的内部旁路。
 async fn tool_forward(verb: &str, body: serde_json::Value) -> Result<serde_json::Value, String> {
     if surface::tool(verb).is_none() {
         return Err(format!("工具面无动词 {verb}"));
     }
     let base = std::env::var("MODALPRISM_HTTP").unwrap_or_else(|_| "http://127.0.0.1:17880".into());
     let client = reqwest::Client::new();
-    let mut request = client.post(format!("{base}/api/v1/tools/{verb}"));
-    if let Ok(project) = std::env::var("MODALPRISM_PROJECT") {
-        request = request.header("x-project-id", project);
-    }
+    let project = std::env::var("MODALPRISM_PROJECT").ok();
+    let request = wire::stamp_write(
+        client.post(format!("{base}/api/v1/tools/{verb}")),
+        &wire::new_idempotency_key("mcp"),
+        &wire::new_request_id("req_mcp"),
+        project.as_deref(),
+    );
     let response = request
         .json(&body)
         .send()

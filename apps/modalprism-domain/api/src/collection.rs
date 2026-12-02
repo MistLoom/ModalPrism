@@ -9,7 +9,7 @@ use axum::routing::{get, post};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use strata_client::TaskFilter;
-use strata_model::QueueName;
+use strata_model::{QueueName, Track};
 
 use crate::error::ApiError;
 use crate::operations::accepted;
@@ -307,7 +307,9 @@ async fn ensure_targets_owned(
         let row = rows
             .iter()
             .find(|row| row["id"].as_str() == Some(id.as_str()))
-            .ok_or_else(|| ApiError::validation("targets", "notFound", format!("信源 {id} 不存在")))?;
+            .ok_or_else(|| {
+                ApiError::validation("targets", "notFound", format!("信源 {id} 不存在"))
+            })?;
         if !crate::catalog::source_editable(row, project_id) {
             return Err(ApiError::validation(
                 "targets",
@@ -373,7 +375,11 @@ async fn get_plan(
     project: crate::ActiveProject,
     Path(plan_id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let plan = plan_row_owned(&state, &plan_id, project.id()).await?;
+    // 计划详情必须带进度与分项游标（方案第 11.2 节：`GET /collection/plans/{planId}`
+    // 返回每个信源的 `acceptedCursor`、`backfillCursor`、可见进度、最近错误与健康）。
+    // 只返回计划本身会让调用方看不到「历史补齐了没有」，而那是区分待获取与
+    // 已获取的唯一依据。与 `plan.get` 工具共用同一实现，不另写一份形状。
+    let plan = plan_get_value(&state, project.id(), &plan_id).await?;
     let mut response = util::ok(&plan);
     if let Ok(value) = plan["etag"].as_str().unwrap_or("").parse() {
         response
@@ -461,7 +467,18 @@ pub(crate) async fn create_plan_value(
     body: &Value,
 ) -> Result<Value, ApiError> {
     let map = util::object(body)?;
-    util::unknown(map, &["id", "name", "description", "strategy", "enabled", "urls", "fromSearch"])?;
+    util::unknown(
+        map,
+        &[
+            "id",
+            "name",
+            "description",
+            "strategy",
+            "enabled",
+            "urls",
+            "fromSearch",
+        ],
+    )?;
     // 单一语义：有计划必有策略。节律/额度等行为字段的定义点只有策略一处。
     let strategy = match map
         .get("strategy")
@@ -475,7 +492,7 @@ pub(crate) async fn create_plan_value(
                 "strategy",
                 "required",
                 "计划必须引用策略（有计划必有策略）：请先创建策略或传入 strategy",
-            ))
+            ));
         }
     };
     // URL 目标（切片 2）：`mp plan new --from-search` 的产物——一次性计划可以只有
@@ -505,7 +522,7 @@ pub(crate) async fn create_plan_value(
                 "urls",
                 "invalid",
                 "urls 必须是字符串数组",
-            ))
+            ));
         }
         None => Vec::new(),
     };
@@ -560,10 +577,9 @@ pub(crate) async fn create_plan_value(
     }
     if recurring {
         for plan in list["plans"].as_array().cloned().unwrap_or_default() {
-            let same_strategy = plan["strategy"].as_str()
-                .map(|value| {
-                    value.trim_start_matches("strategy/") == strategy.as_str()
-                })
+            let same_strategy = plan["strategy"]
+                .as_str()
+                .map(|value| value.trim_start_matches("strategy/") == strategy.as_str())
                 .unwrap_or(false);
             if same_strategy && plan["project"].as_str() == Some(project_id) {
                 return Err(ApiError::validation(
@@ -607,7 +623,9 @@ pub(crate) async fn create_plan_value(
     crate::delivery::sync_plan_rule(
         state,
         &slug,
-        map.get("name").and_then(Value::as_str).unwrap_or("采集计划"),
+        map.get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("采集计划"),
         strategy_doc.get("deliveryTargets"),
         strategy_doc.get("deliveryEnabled").and_then(Value::as_bool),
     )
@@ -1043,10 +1061,22 @@ async fn create_job(
     for target in &targets {
         // 回包统一裸 slug：`/collection/runs`、信源清单对外都是裸 slug，别在这里换形态。
         let source_id = util::source_slug(target);
-        match state.services.task_create(target, queue, true, None).await {
-            Ok(row) => dispatched.push(
-                json!({"sourceId": source_id, "taskId": row.task_id, "status": row.status}),
-            ),
+        match state
+            .services
+            // 批量作业按日常追加下达：补历史必须显式带范围条件，走单次下达。
+            .task_create(
+                target,
+                queue,
+                true,
+                None,
+                false,
+                Track::Forward,
+                assembly::TaskRange::default(),
+            )
+            .await
+        {
+            Ok(row) => dispatched
+                .push(json!({"sourceId": source_id, "taskId": row.task_id, "status": row.status})),
             Err(error) => failed.push(json!({"sourceId": source_id, "error": error.to_string()})),
         }
     }
@@ -1115,7 +1145,14 @@ pub(crate) async fn update_plan_value(
     // 一次性 URL 数据、名称/说明）；行为字段全部在策略上。
     util::unknown(
         map,
-        &["strategy", "enabled", "urls", "appendUrls", "name", "description"],
+        &[
+            "strategy",
+            "enabled",
+            "urls",
+            "appendUrls",
+            "name",
+            "description",
+        ],
     )?;
     let plan = plan_row_owned(state, plan_id, project_id).await?;
     match etag {
@@ -1154,11 +1191,7 @@ pub(crate) async fn update_plan_value(
                     || item["id"].as_str() == Some(strategy_id.as_str())
             })
             .ok_or_else(|| {
-                ApiError::validation(
-                    "strategy",
-                    "notFound",
-                    format!("策略 {strategy_id} 不存在"),
-                )
+                ApiError::validation("strategy", "notFound", format!("策略 {strategy_id} 不存在"))
             })?;
         // 单一语义：改引策略即更换行为基座；投递目标随新策略重新同步（见更新后）。
         let recurring = strategy_doc["trigger"]["kind"].as_str() != Some("oneShot");
@@ -1287,29 +1320,52 @@ async fn plan_with_runs(state: &AppState, plan_id: &str) -> Result<Value, ApiErr
 /// 游标语义：accepted 是恢复时续取的位置，visible 是快照可见位置；只支持游标的
 /// 访问器（rss / api / paid）才有值，http、browser、bundle、push、search 返回 null。
 /// 配置指纹（configHash）变化会丢弃游标（迁移代除外）——这是已有行为，这里原样透出。
-pub(crate) async fn plan_get_value(state: &AppState, project_id: &str, plan_id: &str) -> Result<Value, ApiError> {
+pub(crate) async fn plan_get_value(
+    state: &AppState,
+    project_id: &str,
+    plan_id: &str,
+) -> Result<Value, ApiError> {
     let mut plan = plan_with_runs(state, plan_id).await?;
     if plan["project"].as_str() != Some(project_id) {
         return Err(ApiError::not_found(format!("采集计划 {plan_id}")));
     }
     let sources = crate::catalog::source_rows(state).await?;
+    // 游标与补齐结论各读一次全量：逐信源查每次都要加载一份完整状态视图，
+    // 25 个信源会让一次计划详情退化到几十秒，页面表现为「进度一直转」。
+    let backfill_ranges = state
+        .services
+        .backfill_states()
+        .await
+        .map_err(ApiError::from)?;
+    let cursor_index = state
+        .services
+        .cursor_index()
+        .await
+        .map_err(ApiError::from)?;
     let mut cursors = Vec::new();
     for target in plan["targets"].as_array().cloned().unwrap_or_default() {
         let Some(source_id) = target.as_str().map(util::source_slug) else {
             continue;
         };
-        let (accepted, visible, cumulative) = state
-            .services
-            .source_cursor(&util::source_ref(&source_id))
-            .await
-            .map_err(ApiError::from)?;
-        let row = sources.iter().find(|row| row["id"].as_str() == Some(source_id.as_str()));
+        let cumulative = cursor_index.yields.get(&source_id).copied().unwrap_or(0);
+        // 补历史的已确认位置与补齐结论：判据是「走到空页或到达指定边界」，
+        // 不是「跑过一次」。未补齐必须可见，否则数据来源视图会把只覆盖了
+        // 部分区间的任务显示成已完成。
+        let backfill_range = backfill_ranges
+            .get(&source_id)
+            .cloned()
+            .unwrap_or(Value::Null);
+        let row = sources
+            .iter()
+            .find(|row| row["id"].as_str() == Some(source_id.as_str()));
         cursors.push(json!({
             "sourceId": source_id,
             // 累计产出条数（跨全部日桶），与派发侧 totalItems 上限判定同源。
             "itemCount": cumulative,
-            "acceptedCursor": accepted.unwrap_or(Value::Null),
-            "visibleCursor": visible.unwrap_or(Value::Null),
+            "acceptedCursor": cursor_index.accepted.get(&source_id).cloned().unwrap_or(Value::Null),
+            "backfillCursor": cursor_index.backfill.get(&source_id).cloned().unwrap_or(Value::Null),
+            "backfillRange": backfill_range,
+            "visibleCursor": cursor_index.visible.get(&source_id).cloned().unwrap_or(Value::Null),
             "lastRunAt": row.map(|row| row["lastRunAt"].clone()).unwrap_or(Value::Null),
             "lastError": row.map(|row| row["lastError"].clone()).unwrap_or(Value::Null),
             "health": row.map(|row| row["health"].clone()).unwrap_or(Value::Null),
@@ -1321,10 +1377,13 @@ pub(crate) async fn plan_get_value(state: &AppState, project_id: &str, plan_id: 
     // 与执行侧落盘解析一致；classifyRule 是约定目录的固定说明串。
     // 单一语义：storage 由策略承载，经计划引用的策略解析。
     if let Ok(entries) = config::entries(&state.config_dir, "plan") {
-        let slug = plan["id"].as_str().unwrap_or_default().trim_start_matches("plan/");
+        let slug = plan["id"]
+            .as_str()
+            .unwrap_or_default()
+            .trim_start_matches("plan/");
         if let Some(entry) = entries.into_iter().find(|entry| entry.slug == slug) {
-            let strategy_entries = config::entries(&state.config_dir, "strategy")
-                .unwrap_or_default();
+            let strategy_entries =
+                config::entries(&state.config_dir, "strategy").unwrap_or_default();
             let strategy_slug = entry
                 .doc
                 .get("strategy")
@@ -1351,13 +1410,7 @@ pub(crate) async fn plan_get_value(state: &AppState, project_id: &str, plan_id: 
                 let effective = std::path::Path::new(root)
                     .is_absolute()
                     .then(|| root.to_string())
-                    .unwrap_or_else(|| {
-                        state
-                            .data_dir
-                            .join(root)
-                            .to_string_lossy()
-                            .into_owned()
-                    });
+                    .unwrap_or_else(|| state.data_dir.join(root).to_string_lossy().into_owned());
                 (
                     json!(effective),
                     json!(format!(
@@ -1381,7 +1434,11 @@ pub(crate) async fn plan_get_value(state: &AppState, project_id: &str, plan_id: 
 /// 与 HTTP /collection/runs 的手动触发共用派发入口（dispatch_round），跑一轮后照常
 /// 提交游标；对带 `urls` 的 oneShot 计划（来自 `mp plan new --from-search`），逐条
 /// URL 走 once 的统一摄入路径（直接 HTTP，不经浏览器自动化）。
-pub(crate) async fn plan_run_value(state: &Shared, project_id: &str, plan_id: &str) -> Result<Value, ApiError> {
+pub(crate) async fn plan_run_value(
+    state: &Shared,
+    project_id: &str,
+    plan_id: &str,
+) -> Result<Value, ApiError> {
     let plan = plan_row_owned(state, plan_id, project_id).await?;
     if !plan["enabled"].as_bool().unwrap_or(true) {
         return Err(ApiError::validation(
@@ -1417,9 +1474,10 @@ pub(crate) async fn plan_run_value(state: &Shared, project_id: &str, plan_id: &s
         // 互相递归）；mode 固定 store，无 --file 面。
         let args = json!({ "url": url, "mode": "store" });
         let outcome = async {
-            let request = assembly::tools::OnceRequest::parse_for_surface(&state.services, &args, false)
-                .await
-                .map_err(crate::tools::tool_error)?;
+            let request =
+                assembly::tools::OnceRequest::parse_for_surface(&state.services, &args, false)
+                    .await
+                    .map_err(crate::tools::tool_error)?;
             assembly::tools::once(&state.services, request)
                 .await
                 .map_err(crate::tools::tool_error)
@@ -1452,7 +1510,11 @@ pub(crate) async fn plan_run_value(state: &Shared, project_id: &str, plan_id: &s
     crate::observe::append_audit(
         state,
         "collection.plan.run",
-        if failed.is_empty() { "succeeded" } else { "partial" },
+        if failed.is_empty() {
+            "succeeded"
+        } else {
+            "partial"
+        },
         "计划立即执行一轮",
         json!({"planId": plan_id, "targets": dispatched.len(), "urls": urls.len()}),
         None,
@@ -1726,10 +1788,7 @@ async fn plan_owner_map(
 }
 
 /// 归属为空或等于信源 slug 时，按目标反查补成计划 id；已经是计划 id 的不动。
-fn attribute_plan(
-    run: &mut Value,
-    owner: &std::collections::BTreeMap<String, String>,
-) {
+fn attribute_plan(run: &mut Value, owner: &std::collections::BTreeMap<String, String>) {
     let source = run["sourceId"].as_str().unwrap_or_default().to_string();
     let plan = run["planId"].as_str().unwrap_or_default().to_string();
     if !(plan.is_empty() || plan == source) {
@@ -1752,7 +1811,21 @@ async fn create_run(
 /// 返回异步操作值（202 信封由调用方包）。
 pub(crate) async fn create_run_value(state: &Shared, body: &Value) -> Result<Value, ApiError> {
     let map = util::object(body)?;
-    util::unknown(map, &["sourceId", "mode", "locator", "reason"])?;
+    util::unknown(
+        map,
+        &[
+            "sourceId",
+            "mode",
+            "locator",
+            "reason",
+            "callerTaskId",
+            "track",
+            "since",
+            "until",
+            "limit",
+            "range",
+        ],
+    )?;
     // 信源标识两种形态都接受：其它接口回的是带前缀的模块 id，回传时不能再叠一层前缀。
     let source_id = util::source_slug(&util::non_empty(map, "sourceId")?);
     if source_id.is_empty() {
@@ -1766,6 +1839,27 @@ pub(crate) async fn create_run_value(state: &Shared, body: &Value) -> Result<Val
             "只支持 normal、dryRun 或 singleLocator",
         ));
     }
+    // 进度轨道：缺省为日常追加。补历史必须给出范围条件之一，否则视为未就绪，
+    // 不执行也不改写任何一套位置——没有范围就无从判断「补到哪里为止」。
+    let track = match util::optional_text(map, "track")?.as_deref() {
+        None | Some("") | Some("forward") => Track::Forward,
+        Some("backfill") => Track::Backfill,
+        Some(other) => {
+            return Err(ApiError::validation(
+                "track",
+                "enum",
+                format!("只支持 forward 或 backfill，收到 {other}"),
+            ));
+        }
+    };
+    let backfill_cond = BackfillCondition::read(map)?;
+    if track == Track::Backfill && backfill_cond.is_none() {
+        return Err(ApiError::validation(
+            "track",
+            "notReady",
+            "补历史须给出时间范围、条数上限或指定范围之一",
+        ));
+    }
     let locator = util::optional_text(map, "locator")?;
     if mode == "singleLocator" && locator.is_none() {
         return Err(ApiError::validation(
@@ -1775,6 +1869,8 @@ pub(crate) async fn create_run_value(state: &Shared, body: &Value) -> Result<Val
         ));
     }
     let reason = util::optional_text(map, "reason")?;
+    // 使用方任务编号：原样透传给 Operation，查询时按原值带回。
+    let caller_task_id = util::optional_text(map, "callerTaskId")?;
     let run_id = crate::new_id("run");
     crate::operations::start(
         state,
@@ -1785,11 +1881,59 @@ pub(crate) async fn create_run_value(state: &Shared, body: &Value) -> Result<Val
             "runId": run_id,
             "sourceId": source_id,
             "mode": mode,
+            "track": track.label(),
+            "since": backfill_cond.as_ref().and_then(|c| c.since.clone()),
+            "until": backfill_cond.as_ref().and_then(|c| c.until.clone()),
+            "limit": backfill_cond.as_ref().and_then(|c| c.limit),
+            "range": backfill_cond.as_ref().and_then(|c| c.range.clone()),
             "locator": locator,
             "reason": reason,
+            "callerTaskId": caller_task_id,
         }),
     )
     .await
+}
+
+/// 补历史的范围条件：至少给出其中之一。
+///
+/// 走官方归档页、站点地图或接口分页，不靠反复读取订阅源——反复读同一订阅源
+/// 拿到的还是最近若干条，无法证明历史已补齐，因此不把「重复读取」当作范围。
+#[derive(Debug, Clone)]
+struct BackfillCondition {
+    since: Option<String>,
+    until: Option<String>,
+    limit: Option<u64>,
+    range: Option<String>,
+}
+
+impl BackfillCondition {
+    fn read(map: &serde_json::Map<String, Value>) -> Result<Option<Self>, ApiError> {
+        let since = util::optional_text(map, "since")?
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let until = util::optional_text(map, "until")?
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let range = util::optional_text(map, "range")?
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let limit = match map.get("limit") {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(n)) => n.as_u64().filter(|v| *v > 0),
+            Some(_) => {
+                return Err(ApiError::validation("limit", "type", "必须是正整数"));
+            }
+        };
+        if since.is_none() && until.is_none() && range.is_none() && limit.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            since,
+            until,
+            limit,
+            range,
+        }))
+    }
 }
 
 pub async fn execute_run(
@@ -1813,6 +1957,23 @@ pub async fn execute_run(
             Some(QueueName::Free),
             true,
             locator,
+            // 按指定位置取一次（singleLocator）：本次执行即使成功写入原文，
+            // 也不推进该信源的已确认日常采集位置；与地址是否恰好等于平时的
+            // 取数位置无关。mode 为 normal（含带了 locator 的情形）不标记，
+            // 维持既有推进约定。
+            mode == "singleLocator",
+            // 轨道：补历史推进 backfillCursor，其余推进 acceptedCursor。
+            match action["track"].as_str() {
+                Some("backfill") => strata_model::Track::Backfill,
+                _ => strata_model::Track::Forward,
+            },
+            // 区间条件随任务走，落到执行侧的准入判定。此前只记进操作动作、
+            // 不参与取数，表现为「带了区间、跑了、按默认额度取」的静默失效。
+            assembly::TaskRange {
+                since: action["since"].as_str().map(str::to_string),
+                until: action["until"].as_str().map(str::to_string),
+                limit: action["limit"].as_u64(),
+            },
         )
         .await
         .map_err(ApiError::from)?;

@@ -16,6 +16,7 @@ base64.workspace = true
 bytes.workspace = true
 config = { path = "../../../modalprism-domain/config" }
 egress = { path = "../egress" }
+fs4.workspace = true
 paid = { path = "../paid" }
 planner = { path = "../planner" }
 reqwest.workspace = true

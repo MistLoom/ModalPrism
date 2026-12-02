@@ -48,6 +48,12 @@ pub trait Queue: Send + Sync {
     async fn trigger_vectorize(&self, source: &str) -> Result<(), PlannerError>;
     async fn accepted_cursor(&self, source: &str) -> Result<Option<Value>, PlannerError>;
     async fn visible_cursor(&self, source: &str) -> Result<Option<Value>, PlannerError>;
+    /// 指定轨道上的已确认位置。默认取日常追加，补历史由实现按 scope 分开。
+    async fn accepted_cursor_on(
+        &self,
+        source: &str,
+        track: strata_model::Track,
+    ) -> Result<Option<Value>, PlannerError>;
 }
 
 #[derive(Clone)]
@@ -72,6 +78,20 @@ impl MemoryQueue {
 
     pub async fn publish(&self) {
         *self.visible.lock().await = self.accepted.lock().await.clone();
+    }
+
+    /// 读任一枚非游标状态，供测试核对「补齐结论」这类非游标声明。
+    ///
+    /// 不并进 `Queue` trait：生产实现按需查询，把它加进端口会让所有实现
+    /// 为一个测试专用读取方法付代价。
+    pub async fn state(&self, scope: &str, key: &str) -> Option<Value> {
+        self.accepted
+            .lock()
+            .await
+            .iter()
+            .rev()
+            .find(|(found_scope, found_key, _)| found_scope == scope && found_key == key)
+            .map(|(_, _, value)| value.clone())
     }
 }
 
@@ -277,13 +297,22 @@ impl Queue for MemoryQueue {
     }
 
     async fn accepted_cursor(&self, source: &str) -> Result<Option<Value>, PlannerError> {
+        self.accepted_cursor_on(source, strata_model::Track::Forward)
+            .await
+    }
+
+    async fn accepted_cursor_on(
+        &self,
+        source: &str,
+        track: strata_model::Track,
+    ) -> Result<Option<Value>, PlannerError> {
         Ok(self
             .accepted
             .lock()
             .await
             .iter()
             .rev()
-            .find(|(scope, key, _)| scope == "cursor" && key == source)
+            .find(|(scope, key, _)| scope == track.cursor_scope() && key == source)
             .map(|(_, _, value)| value.clone()))
     }
 

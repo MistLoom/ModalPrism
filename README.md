@@ -344,9 +344,12 @@ curl -s "http://127.0.0.1:17880/api/v1/catalog/sources?limit=20"
 curl -s "http://127.0.0.1:17880/api/v1/content/items?query=agent&limit=10"
 curl -s http://127.0.0.1:17880/api/v1/operations/op_01...
 curl -s -X POST http://127.0.0.1:17880/api/v1/collection/runs \
-  -H 'idempotency-key: manual-1' -H 'content-type: application/json' \
-  -d '{"sourceId":"openai-news","mode":"normal"}'
+  -H 'idempotency-key: manual-1' -H 'x-request-id: req_manual_1' \
+  -H 'content-type: application/json' \
+  -d '{"sourceId":"openai-news","mode":"normal","callerTaskId":"task-0001"}'
 ```
+
+Write requests must carry both `Idempotency-Key` (8 to 200 characters) and `X-Request-Id`; cross-host deployments add `Authorization: Bearer <service-token>`. Read-only search, fetch and parse do not need them. `callerTaskId` is the caller's own task id: passed in on dispatch, returned verbatim on queries and deliveries.
 
 Async actions return `202`, an Operation body and `Location`. The same surface covers catalog, collection, content, delivery, notifications, search, settings, operations, observability, and monitor; there is no generic ability invoke and no raw config-file CRUD.
 

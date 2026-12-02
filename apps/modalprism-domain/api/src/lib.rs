@@ -9,17 +9,24 @@ mod catalog;
 mod channels;
 mod collection;
 mod content;
+pub mod content_process;
 pub mod delivery;
+pub mod delivery_package;
 pub mod dictionary;
+pub mod engine;
 mod error;
 pub mod external;
+pub mod extraction;
+pub mod ingest_delivery;
 mod maintenance;
-pub mod monitor;
 mod models;
+pub mod monitor;
 mod notifications;
 mod observe;
 mod operations;
 mod preconditions;
+pub mod process;
+pub mod processing;
 mod projects;
 pub mod search;
 mod settings;
@@ -55,6 +62,12 @@ use crate::error::REQUEST_ID;
 /// HTTP 服务版本，随公开协议冻结。
 pub const API_VERSION: &str = "1.0.0";
 
+/// 幂等键占位的失效时长（分钟）。
+///
+/// 占位后进程崩溃会留下未完成行；超过这个时长允许同一键被新请求接管，
+/// 避免一行残留把某个键永久锁死。
+const IDEMPOTENCY_HOLD_MINUTES: i64 = 10;
+
 /// 结构化解析钩子：宿主（collector）注入 rawprism 调用；未设置时 /parse 返回 412。
 pub type ParseHookFuture =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send>>;
@@ -79,6 +92,8 @@ pub struct AppState {
     /// 返回后再拿可变引用已不可能（Arc::get_mut 静默失败），共享后单写仍安全。
     pub parse_hook: std::sync::OnceLock<ParseHook>,
     pub monitor_hook: std::sync::OnceLock<MonitorHook>,
+    /// 跨机部署的服务令牌（启动时读入）。本机互访时为 `None`。
+    pub service_token: Option<String>,
 }
 
 pub type Shared = Arc<AppState>;
@@ -103,6 +118,8 @@ impl AppState {
             retention_at: Arc::new(AtomicU64::new(0)),
             parse_hook: std::sync::OnceLock::new(),
             monitor_hook: std::sync::OnceLock::new(),
+            // 只在启动时读一次：令牌变更需要重启，这也让「哪来的令牌」可追溯。
+            service_token: wire::service_token(),
         });
         // 作业事件出口：planner 租约下执行的取数/跟页任务把 raw.ready、
         // normalized.ready、job.failed、job.cancelled 落进观察事件流。
@@ -265,6 +282,10 @@ pub fn router(state: Shared) -> Router {
         ))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
+            service_token_guard,
+        ))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
             maintenance_guard,
         ))
         .layer(middleware::from_fn_with_state(state, associate));
@@ -416,11 +437,36 @@ impl<S: Send + Sync> FromRequestParts<S> for ActiveProject {
     }
 }
 
+/// 只读方法：不改状态，不要求写请求双头，也不进重放缓存。
+fn is_read_request(method: &Method, path: &str) -> bool {
+    !route_writes(method.as_str(), path)
+}
+
+/// 用 POST 表达的查询入口：检索、抓取、结构化识别都只读，不落业务状态。
+///
+/// 它们每次都应返回当前结果；按幂等键回放会把上一次的结果当成这一次的结果返回，
+/// 因此不要求双头，也不进重放缓存。清单由 `external_docs.rs` 的路由一致性测试守住：
+/// 路由改名或下线而清单没跟着改，测试会失败。
+pub const QUERY_POST_PATHS: &[&str] = &["/search", "/fetch", "/parse"];
+
+fn is_query_post(path: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    QUERY_POST_PATHS.contains(&path)
+}
+
+/// 该路由是否会写存储。
+///
+/// 只读清单里多登记一条写路由，那条路由就会静默跳过幂等保护——比起多要一次
+/// 双头的可见失败，这种静默失效危险得多。因此这里对未登记的写方法一律按写入
+/// 处理，由 `external_docs.rs` 核对清单里的路径确实只读。
+pub fn route_writes(method: &str, path: &str) -> bool {
+    !matches!(method, "GET" | "HEAD" | "OPTIONS") && !is_query_post(path)
+}
+
 /// 维护模式拒绝写入；维护端点自身与操作取消/重试保持可达。
 async fn maintenance_guard(State(state): State<Shared>, request: Request, next: Next) -> Response {
-    let method = request.method().clone();
     let path = request.uri().path().to_string();
-    let writable = method != Method::GET && method != Method::HEAD && method != Method::OPTIONS;
+    let writable = !is_read_request(request.method(), &path);
     // 维护期间只保留取消/重试入口；新的清空、预演与写入全部阻断。
     // 维护端点自身保持可达：上次清空/恢复出厂失败后，控制台要能重新预演再执行，
     // 而不是只能重启进程。
@@ -435,25 +481,84 @@ async fn maintenance_guard(State(state): State<Shared>, request: Request, next: 
     next.run(request).await
 }
 
-/// 幂等重放：只处理带 Idempotency-Key 的写请求，成功响应原样回放。
+/// 阶段 01 运行边界：监听范围超出本机时，写接口要求 Authorization: Bearer 服务令牌。
+/// 本机互访（默认 127.0.0.1:17880）不要求令牌，不使用操作者登录凭证。
+/// 判定规则在 `wire`，与其他调用方同源；令牌在启动时读入 `AppState`，
+/// 不在每个请求里重读环境变量——那样测试无法在进程内并行，也看不出令牌来源。
+async fn service_token_guard(
+    State(state): State<Shared>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let provided = request
+        .headers()
+        .get(wire::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let visit = wire::judge_visit(
+        state.http_addr.ip().is_loopback(),
+        !is_read_request(request.method(), request.uri().path()),
+        state.service_token.as_deref(),
+        provided.as_deref(),
+    );
+    match visit {
+        wire::Visit::Allow => next.run(request).await,
+        wire::Visit::Unauthorized => {
+            ApiError::unauthorized("写接口需要有效的 Authorization: Bearer 服务令牌")
+                .into_response()
+        }
+        wire::Visit::TokenNotConfigured => ApiError::dependency(
+            "服务监听超出本机，须配置服务令牌（MODALPRISM_SERVICE_TOKEN）后才能接受写入",
+        )
+        .into_response(),
+    }
+}
+
+/// 幂等重放：写请求必须携带 `Idempotency-Key` 与 `X-Request-Id`，
+/// 同键同体重放返回首次结果。规则与服务端、各个自有调用方同源（见 `wire`）。
 async fn idempotency(State(state): State<Shared>, request: Request, next: Next) -> Response {
     let method = request.method().clone();
-    if method == Method::GET || method == Method::HEAD || method == Method::OPTIONS {
+    if is_read_request(&method, request.uri().path()) {
         return next.run(request).await;
+    }
+    // 阶段 01 约定：写请求必须同时携带 Idempotency-Key 与 X-Request-Id；
+    // 缺任一不得当作有效写入（不产生新的独立执行，也不更新进度）。
+    let request_id = request
+        .headers()
+        .get(wire::REQUEST_ID)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    if wire::check_request_id(&request_id).is_err() {
+        return ApiError::validation("X-Request-Id", "missing", "写请求必须携带 X-Request-Id")
+            .into_response();
     }
     let Some(key) = request
         .headers()
-        .get("idempotency-key")
+        .get(wire::IDEMPOTENCY_KEY)
         .and_then(|value| value.to_str().ok())
         .map(str::trim)
-        .filter(|value| !value.is_empty())
         .map(str::to_string)
     else {
-        return next.run(request).await;
+        return ApiError::validation(
+            "Idempotency-Key",
+            "missing",
+            "写请求必须携带 Idempotency-Key",
+        )
+        .into_response();
     };
-    if key.len() < 8 || key.len() > 200 {
-        return ApiError::validation("Idempotency-Key", "length", "长度需要在 8 到 200 之间")
-            .into_response();
+    if let Err(reason) = wire::check_idempotency_key(&key) {
+        return match reason {
+            wire::KeyRejection::Missing => ApiError::validation(
+                "Idempotency-Key",
+                "missing",
+                "写请求必须携带 Idempotency-Key",
+            ),
+            wire::KeyRejection::Length => {
+                ApiError::validation("Idempotency-Key", "length", "长度需要在 8 到 200 之间")
+            }
+        }
+        .into_response();
     }
     let (parts, body) = request.into_parts();
     let bytes = match axum::body::to_bytes(body, 32 * 1024 * 1024).await {
@@ -461,9 +566,17 @@ async fn idempotency(State(state): State<Shared>, request: Request, next: Next) 
         Err(_) => return ApiError::invalid("读取请求体失败").into_response(),
     };
     let fingerprint = util::fingerprint(method.as_str(), &parts.uri.to_string(), &bytes);
-    match state.store.reserve_idempotent(&key, &fingerprint).await {
+    // 作用域取活跃项目：同一次调用在不同项目下是两次写入，键不能互相覆盖。
+    // 未指定项目时归默认项目，与其余项目隔离口径一致。
+    let scope = project_scope(&parts);
+    let stale_before = stale_cutoff(IDEMPOTENCY_HOLD_MINUTES);
+    match state
+        .store
+        .reserve_idempotent(&scope, &key, &fingerprint, &stale_before)
+        .await
+    {
         Ok(true) => {}
-        Ok(false) => match state.store.idempotent(&key, &fingerprint).await {
+        Ok(false) => match state.store.idempotent(&scope, &key, &fingerprint).await {
             Ok(Some((status, body))) if status != 0 => {
                 let mut response = Response::new(Body::from(body.to_string()));
                 *response.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
@@ -496,13 +609,43 @@ async fn idempotency(State(state): State<Shared>, request: Request, next: Next) 
         let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         let _ = state
             .store
-            .remember_idempotent(&key, &fingerprint, status.as_u16(), &value)
+            .remember_idempotent(&scope, &key, &fingerprint, status.as_u16(), &value)
             .await;
         let response = Response::from_parts(parts, Body::from(bytes));
         return response;
     }
-    let _ = state.store.forget_idempotent(&key).await;
+    let _ = state.store.forget_idempotent(&scope, &key).await;
     response
+}
+
+/// 幂等键作用域的取值：活跃项目编号。
+///
+/// 用请求头而不是路径推断：项目隔离对整条 `/api/v1` 一致，路径里不带项目。
+/// 未带头时归默认项目，与 [`ActiveProject`] 的回落口径相同。
+fn project_scope(parts: &axum::http::request::Parts) -> String {
+    parts
+        .headers
+        .get(wire::PROJECT_ID)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| crate::projects::DEFAULT_PROJECT_ID.to_string())
+}
+
+/// 未完成占位视为失效的时间点。
+///
+/// 占位后崩溃留下的行不该永久挡住同一个键：超过这个时长还没有结果，就允许
+/// 新请求接管。时长按「一次写请求的合理上限」取值，不按业务执行时长——被接受的
+/// 长任务由 `202` + `Location` 表达，不靠幂等键等待。
+fn stale_cutoff(minutes: i64) -> String {
+    time::OffsetDateTime::now_utc()
+        .checked_sub(time::Duration::minutes(minutes))
+        .and_then(|at| {
+            at.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+        .unwrap_or_else(now)
 }
 
 pub(crate) fn now() -> String {

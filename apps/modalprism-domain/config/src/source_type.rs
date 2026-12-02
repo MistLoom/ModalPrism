@@ -643,8 +643,7 @@ mod tests {
             .map(|entry| {
                 (
                     entry.slug.as_str(),
-                    entry
-                        .doc["targets"]
+                    entry.doc["targets"]
                         .as_array()
                         .cloned()
                         .unwrap_or_default()
@@ -971,7 +970,10 @@ mod tests {
     /// 后端允许、前端看不见，等于把缺省管道藏起来。
     #[test]
     fn registry_projects_universal_adapters() {
-        for spec in REGISTRY.iter().filter(|item| item.allowed_adapters.is_some()) {
+        for spec in REGISTRY
+            .iter()
+            .filter(|item| item.allowed_adapters.is_some())
+        {
             let allowed = allowed_adapters_of(spec).expect("专用清单存在则全集也存在");
             for adapter in UNIVERSAL_ADAPTERS {
                 assert!(
@@ -981,12 +983,18 @@ mod tests {
                 );
             }
         }
-        let items = registry_json()["items"].as_array().cloned().unwrap_or_default();
+        let items = registry_json()["items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         let web = items
             .iter()
             .find(|item| item["id"] == json!("web"))
             .expect("注册表应有 web 项");
-        let projected = web["allowedAdapters"].as_array().cloned().unwrap_or_default();
+        let projected = web["allowedAdapters"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         let projected: Vec<&str> = projected.iter().filter_map(Value::as_str).collect();
         assert!(
             projected.contains(&"smart-discover"),

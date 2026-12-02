@@ -145,6 +145,11 @@ impl ApiError {
         )
     }
 
+    /// 阶段 01 运行边界：跨机访问写接口但服务令牌缺失或无效。
+    pub fn unauthorized(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, "unauthorized", message)
+    }
+
     pub fn dependency(message: impl Into<String>) -> Self {
         Self::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -278,7 +283,10 @@ fn invalid_declaration(diagnostics: config::Diagnostics) -> ApiError {
             }
         })
         .collect();
-    let mut message = shown.first().cloned().unwrap_or_else(|| "声明未通过配置校验".into());
+    let mut message = shown
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "声明未通过配置校验".into());
     if items.len() > shown.len() {
         message = format!("{message}（另有 {} 条）", items.len() - shown.len());
     }
@@ -317,7 +325,10 @@ fn declaration_ref(file: &str) -> String {
     if (singular != "source" && singular != "adapter") || name.is_empty() {
         return "declaration".to_string();
     }
-    match name.strip_suffix(".yaml").or_else(|| name.strip_suffix(".yml")) {
+    match name
+        .strip_suffix(".yaml")
+        .or_else(|| name.strip_suffix(".yml"))
+    {
         Some(stem) if !stem.is_empty() => format!("{singular}/{stem}"),
         // 没有后缀但已是 `sources/demo` 这类形态的，按单数目录回写。
         None if !name.contains('/') => format!("{singular}/{name}"),
@@ -364,10 +375,12 @@ mod tests {
             body["error"]["fieldErrors"][0]["code"],
             "sourceNotCollectable"
         );
-        assert!(body["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("采集入口"));
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("采集入口")
+        );
     }
 
     #[test]
@@ -410,13 +423,21 @@ mod tests {
             source: std::io::Error::other("denied"),
         });
         assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(!error.body()["error"]["message"].as_str().unwrap().contains("data"));
+        assert!(
+            !error.body()["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("data")
+        );
     }
 
     #[test]
     fn declaration_ref_maps_files_to_module_ids() {
         assert_eq!(declaration_ref("sources/demo.yaml"), "source/demo");
-        assert_eq!(declaration_ref("adapters/html-list.yml"), "adapter/html-list");
+        assert_eq!(
+            declaration_ref("adapters/html-list.yml"),
+            "adapter/html-list"
+        );
         assert_eq!(declaration_ref("source/demo"), "source/demo");
         // 没有来源文件的诊断也给个可用的字段名，不让 fieldErrors 出现空字段。
         assert_eq!(declaration_ref(""), "declaration");

@@ -1,17 +1,19 @@
 //! 执行一个已租约的任务。访问器产出信封，空 pipeline 写成 raw facet。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use accessors::{AccessContext, AccessError, AccessHints, AccessRequest, Accessor, Session, SessionPool};
+use accessors::{
+    AccessContext, AccessError, AccessHints, AccessRequest, Accessor, Session, SessionPool,
+};
 use accessors_builtin::{BrowserAccessor, MoliCommand, by_id};
+use adapters::processor as processors;
 use adapters::{
     Admission, DetectorChoice, FollowRequest, Mount, PartBytes, Registry, empty_identities,
     parse_pipeline, run, source_view,
 };
-use adapters::processor as processors;
 use async_trait::async_trait;
 use bytes::Bytes;
 use config::Snapshot;
@@ -161,6 +163,14 @@ pub(crate) async fn prepare_fetch(
             .unwrap_or(Value::Array(Vec::new()))
     };
     let max_fetches = detail_budget(&module);
+    // 记录一次取数的跟进预算。这是唯一计算处，因此日志也只在这里打：
+    // 预算为 0 时跟进不会生成，而配置是否被读到只有这一处能回答。
+    tracing::info!(
+        task = %task.task_id,
+        source = task.source_id.as_str(),
+        max_fetches,
+        "取数跟进预算"
+    );
     Ok(PreparedFetch {
         module,
         pipeline,
@@ -175,6 +185,22 @@ pub(crate) async fn prepare_fetch(
 }
 
 /// 单批处理：一条（页）信封 → 管道 ops。与 `fetch` 的整批路径共用同一套回退语义。
+/// 采集位置的推进界线与批内封口判断。`bound` 为最后一条实际写入原文的
+/// 信封序号（遇写不进原文的条目即冻结，见 `raw_ops` / `append_raw_ops`）。
+/// 返回该信封的续取游标，以及本批是否前缀完整（末尾没有写不进原文的
+/// 条目）。前缀不完整时，本批界线之后的任何游标——包括后续批次的——
+/// 都不得再越过本批尚未写入原文的内容。
+fn bound_cursor(envelopes: &[RawEnvelope], bound: Option<usize>) -> (Option<Value>, bool) {
+    let complete = match bound {
+        Some(index) => index + 1 == envelopes.len(),
+        None => envelopes.is_empty(),
+    };
+    let cursor = bound
+        .and_then(|index| envelopes.get(index))
+        .and_then(|envelope| envelope.cursor_candidate.clone());
+    (cursor, complete)
+}
+
 async fn process_batch(
     state: &FetchState,
     task: &strata_model::AccessTask,
@@ -183,7 +209,7 @@ async fn process_batch(
     initial: bool,
     resource: Option<&Rid>,
     envelopes: &[RawEnvelope],
-) -> Result<(Vec<Op>, Vec<FollowRequest>), Classified> {
+) -> Result<(Vec<Op>, Vec<FollowRequest>, Option<Value>, bool, bool), Classified> {
     if pipeline.as_array().is_some_and(Vec::is_empty) || pipeline.is_null() {
         match adapted_ops(
             state,
@@ -196,19 +222,41 @@ async fn process_batch(
         )
         .await
         {
-            Ok(result) => Ok(result),
+            Ok(result) => {
+                let (mut ops, follows, range_complete) = result;
+                // 适配成功不等于原文已落库：按批处理时，适配成功的内容同样须由程序
+                // 写入原文快照；写不进原文的信封不会冒充一次成功保存。
+                let last_raw = append_raw_ops(&mut ops, task, envelopes)?;
+                let (cursor, complete) = bound_cursor(envelopes, last_raw);
+                Ok((ops, follows, cursor, complete, range_complete))
+            }
             Err(error) => {
                 // 采集不因适配失败而中断：退回「只存原文」，失败原因留运行日志。
                 tracing::warn!(task = %task.task_id, error = %error.message, "管道适配失败，退回只存原文");
-                Ok((raw_ops(envelopes)?, Vec::new()))
+                let (ops, last_raw) = raw_ops(envelopes)?;
+                let (cursor, complete) = bound_cursor(envelopes, last_raw);
+                Ok((ops, Vec::new(), cursor, complete, false))
             }
         }
     } else {
         match adapted_ops(state, task, module, envelopes, pipeline, initial, resource).await {
-            Ok(result) => Ok(result),
+            Ok(result) => {
+                let (mut ops, follows, range_complete) = result;
+                let last_raw = append_raw_ops(&mut ops, task, envelopes)?;
+                let (cursor, complete) = bound_cursor(envelopes, last_raw);
+                Ok((ops, follows, cursor, complete, range_complete))
+            }
             Err(error) => {
-                tracing::warn!(task = %task.task_id, error = %error.message, "批式适配失败");
-                Err(error)
+                // 适配失败退回「只存原文」，不把整次采集判为失败。
+                //
+                // 原文此时已经抓到：丢弃整条结果等于「因为抽不出正文而假装没采到」。
+                // 实际撞到的是识别引擎用 XML 解析器处理 HTML，页面里一个裸 `&`
+                // 就让整批条目消失，只留下无正文的原文占位。
+                // 与未声明管道的分支保持同一行为。
+                tracing::warn!(task = %task.task_id, error = %error.message, "批式适配失败，退回只存原文");
+                let (ops, last_raw) = raw_ops(envelopes)?;
+                let (cursor, complete) = bound_cursor(envelopes, last_raw);
+                Ok((ops, Vec::new(), cursor, complete, false))
             }
         }
     }
@@ -248,14 +296,19 @@ pub async fn fetch_batched(
         new_resources: 0,
         follow_requests: Vec::new(),
         last: None,
+        last_raw_cursor: None,
+        sealed: false,
+        range_complete: false,
     };
     crate::transport::REQUEST_DEADLINE
         .scope(
             deadline,
             crate::transport::SOURCE_PROXY.scope(
                 source_proxy,
-                crate::transport::EGRESS_POLICY
-                    .scope(egress_policy, accessor.access_batched(request, &context, &mut batch_ops)),
+                crate::transport::EGRESS_POLICY.scope(
+                    egress_policy,
+                    accessor.access_batched(request, &context, &mut batch_ops),
+                ),
             ),
         )
         .await
@@ -264,16 +317,19 @@ pub async fn fetch_batched(
         new_resources,
         follow_requests,
         last,
+        last_raw_cursor,
+        range_complete,
         ..
     } = batch_ops;
-    let follows = if task.reason == TaskReason::Schedule && max_fetches > 0 {
+    let follows = if allows_follow(task.reason) && max_fetches > 0 {
         follow_tasks(task, &follow_requests)?
     } else {
         Vec::new()
     };
     let success = TaskSuccess {
         ops: Vec::new(),
-        cursor: last.as_ref().and_then(|item| item.cursor_candidate.clone()),
+        // 结算游标同样以最后一条实际写入原文的信封为界，不按页末游标推进。
+        cursor: last_raw_cursor,
         receipt: match &last {
             Some(envelope) => receipt_of(&state.paid, envelope).await?,
             None => None,
@@ -295,6 +351,7 @@ pub async fn fetch_batched(
         adapters: Vec::new(),
         follows: Vec::new(),
         ops_committed: true,
+        range_complete,
     };
     Ok(Fetched {
         success,
@@ -315,6 +372,35 @@ struct BatchOpsCommit<'a> {
     new_resources: u64,
     follow_requests: Vec<FollowRequest>,
     last: Option<RawEnvelope>,
+    /// 跨批累积：最后一条实际写入原文的信封的续取游标。结算游标以此收口，
+    /// 不得越过原文尚未写入的内容。
+    last_raw_cursor: Option<Value>,
+    /// 封口：某批内出现写不进原文的条目后，其后任何批次的游标都不得越过
+    /// 该条，采集位置就此停住；原文照常只追加写入。
+    sealed: bool,
+    /// 跨批累积：任一批走到了区间上界即视为本次执行已走完该区间。
+    range_complete: bool,
+}
+
+/// 批式提交的游标决定：返回本次应提交给 sink 的游标。`last_raw_cursor` 与
+/// `sealed` 跨批累积。本批前缀不完整（批内有写不进原文的条目）时，先以本批
+/// 界线游标收口，然后封口——后续批次即使写入原文，也只提交 None，不再推进。
+fn batch_commit_cursor(
+    last_raw_cursor: &mut Option<Value>,
+    sealed: &mut bool,
+    raw_cursor: Option<Value>,
+    prefix_complete: bool,
+) -> Option<Value> {
+    if *sealed {
+        return None;
+    }
+    if raw_cursor.is_some() {
+        *last_raw_cursor = raw_cursor.clone();
+    }
+    if !prefix_complete {
+        *sealed = true;
+    }
+    raw_cursor
 }
 
 #[async_trait]
@@ -322,7 +408,9 @@ impl accessors::BatchHandler for BatchOpsCommit<'_> {
     async fn batch(
         &mut self,
         envelopes: Vec<RawEnvelope>,
-        cursor: Option<Value>,
+        // 页末续取游标不再直接采用：提交与结算游标一律以本批最后一条实际写入
+        // 原文的信封为界，避免越过同批中原文尚未成功写入的内容。
+        _cursor: Option<Value>,
     ) -> Result<(), AccessError> {
         self.state.events.raw_ready(self.task, envelopes.len());
         let result = process_batch(
@@ -336,9 +424,11 @@ impl accessors::BatchHandler for BatchOpsCommit<'_> {
         )
         .await;
         self.initial = false;
-        let (ops, follow_requests) = result.map_err(|error| {
-            AccessError::new(error.class, error.message)
-        })?;
+        let (ops, follow_requests, raw_cursor, prefix_complete, range_complete) =
+            result.map_err(|error| AccessError::new(error.class, error.message))?;
+        // 任一批走到区间上界即视为本次执行已走完该区间：补历史可能分多批，
+        // 只看最后一批会把「前面已经越过上界」误判为未补齐。
+        self.range_complete |= range_complete;
         self.state.events.normalized_ready(self.task, ops.len());
         self.follow_requests.extend(follow_requests);
         self.new_resources += ops
@@ -348,8 +438,16 @@ impl accessors::BatchHandler for BatchOpsCommit<'_> {
         if let Some(envelope) = envelopes.last() {
             self.last = Some(envelope.clone());
         }
+        // 提交游标以本批最后一条实际写入原文的信封为界；本批内尚有未写入
+        // 原文的条目时先收口再封口，其后批次不再推进采集位置。
+        let commit_cursor = batch_commit_cursor(
+            &mut self.last_raw_cursor,
+            &mut self.sealed,
+            raw_cursor,
+            prefix_complete,
+        );
         self.sink
-            .commit(ops, cursor)
+            .commit(ops, commit_cursor)
             .await
             .map_err(|error| AccessError::new(ErrorClass::Transient, error.message))
     }
@@ -370,7 +468,9 @@ pub async fn fetch(
                 prepared.source_proxy.clone(),
                 crate::transport::EGRESS_POLICY.scope(
                     prepared.egress_policy.clone(),
-                    prepared.accessor.access(prepared.request.clone(), &prepared.context),
+                    prepared
+                        .accessor
+                        .access(prepared.request.clone(), &prepared.context),
                 ),
             ),
         )
@@ -381,7 +481,7 @@ pub async fn fetch(
     let module = &prepared.module;
     let pipeline = &prepared.pipeline;
     let initial = prepared.initial;
-    let (ops, follow_requests) =
+    let (ops, follow_requests, last_raw_cursor, range_complete) =
         if pipeline.as_array().is_some_and(Vec::is_empty) || pipeline.is_null() {
             // 未声明管道不等于放弃解析：默认交给智能适配器（识别可用时按区域切分），
             // 失败再退回「只存原文」，采集不因适配失败而中断。
@@ -396,21 +496,78 @@ pub async fn fetch(
             )
             .await
             {
-                Ok(result) => result,
-                Err(_) => (raw_ops(&envelopes)?, Vec::new()),
+                Ok(result) => (result.0, result.1, None, result.2),
+                Err(_) => {
+                    let (ops, last_raw) = raw_ops(&envelopes)?;
+                    let cursor = last_raw
+                        .and_then(|index| envelopes.get(index))
+                        .and_then(|envelope| envelope.cursor_candidate.clone());
+                    (ops, Vec::new(), cursor, false)
+                }
             }
         } else {
-            adapted_ops(state, task, module, &envelopes, pipeline, initial, resource.as_ref())
-                .await?
+            // 显式声明了管道：适配失败同样退回「只存原文」，与未声明管道的分支
+            // 保持同一行为。
+            //
+            // 原实现用 `?` 把错误直接抛出，后果是整次采集被判失败——原文其实已经
+            // 抓到并写入，却因适配器抽不出正文而丢弃整条结果。实际撞到的是：
+            // 识别引擎用 XML 解析器处理 HTML，页面里一个裸 `&` 就让整批条目消失，
+            // 只留下无正文的原文占位。适配失败是「这一步没做成」，不是「这次没采到」。
+            match adapted_ops(
+                state,
+                task,
+                module,
+                &envelopes,
+                pipeline,
+                initial,
+                resource.as_ref(),
+            )
+            .await
+            {
+                Ok(result) => (result.0, result.1, None, result.2),
+                Err(error) => {
+                    tracing::warn!(
+                        task = %task.task_id,
+                        error = %error.message,
+                        "管道适配失败，退回只存原文"
+                    );
+                    let (ops, last_raw) = raw_ops(&envelopes)?;
+                    let cursor = last_raw
+                        .and_then(|index| envelopes.get(index))
+                        .and_then(|envelope| envelope.cursor_candidate.clone());
+                    (ops, Vec::new(), cursor, false)
+                }
+            }
         };
     // 规整就绪：管道产出数据面之后广播 normalized.ready。
     state.events.normalized_ready(task, ops.len());
     let max_fetches = prepared.max_fetches;
-    let follows = if task.reason == TaskReason::Schedule && max_fetches > 0 {
+    // 记录预算与实际产出：跟进不生成时，需要能区分「没声明预算」
+    // 与「适配器没产出」这两种完全不同的原因。
+    tracing::info!(
+        task = %task.task_id,
+        source = task.source_id.as_str(),
+        reason = ?task.reason,
+        max_fetches,
+        follow_requests = follow_requests.len(),
+        "跟进预算与请求数"
+    );
+    let follows = if allows_follow(task.reason) && max_fetches > 0 {
         follow_tasks(task, &follow_requests)?
     } else {
         Vec::new()
     };
+    if follow_requests.is_empty() && allows_follow(task.reason) && max_fetches > 0 {
+        // 适配器没有产出任何跟进请求，而任务本身允许跟进：说明列表阶段的
+        // 条目被判成「自带全文」或「视频页」。这条日志用于区分两种情况——
+        // 否则只能看到「没有跟进任务」，无从判断是配置、适配器还是页面形态。
+        tracing::warn!(
+            task = %task.task_id,
+            source = task.source_id.as_str(),
+            max_fetches,
+            "适配器未产出跟进请求"
+        );
+    }
     let new_resources = ops
         .iter()
         .filter(|op| matches!(op, Op::Ensure { .. }))
@@ -418,7 +575,9 @@ pub async fn fetch(
     let last = envelopes.last();
     let success = TaskSuccess {
         ops,
-        cursor: last.and_then(|item| item.cursor_candidate.clone()),
+        // 结算游标以最后一条实际写入原文的信封为界；本执行没有原文写入时为
+        // None，runner 侧不会推进采集位置。
+        cursor: last_raw_cursor,
         receipt: match last {
             Some(envelope) => receipt_of(&state.paid, envelope).await?,
             None => None,
@@ -439,6 +598,7 @@ pub async fn fetch(
         adapters: Vec::new(),
         follows: Vec::new(),
         ops_committed: false,
+        range_complete,
     };
     Ok(Fetched {
         success,
@@ -510,6 +670,13 @@ pub(crate) async fn inbound_ops(
         batch_key: None,
         pipeline: None,
         vectorize: false,
+        single_locator: false,
+        // 推送入口不参与信源采集位置的推进，按日常追加轨道记录。
+        track: strata_model::Track::Forward,
+        // 推送是外部推来的单条内容，没有区间条件。
+        since: None,
+        until: None,
+        limit: None,
         generation: state.snapshot.generation,
     };
     let pipeline = module
@@ -528,15 +695,15 @@ pub(crate) async fn inbound_ops(
         )
         .await
         {
-            Ok((ops, _)) => ops,
-            Err(_) => raw_ops(envelopes)?,
+            Ok((ops, _, _)) => ops,
+            Err(_) => raw_ops(envelopes)?.0,
         };
         stamp_source(&mut ops, task.source_id.as_str());
         Ok(ops)
     } else {
         adapted_ops(state, &task, module, envelopes, &pipeline, false, None)
             .await
-            .map(|(ops, _)| ops)
+            .map(|(ops, _, _)| ops)
     }
 }
 
@@ -550,14 +717,22 @@ fn default_pipeline(reason: TaskReason) -> Value {
     serde_json::json!([{ "run": [adapter] }])
 }
 
-fn raw_ops(envelopes: &[RawEnvelope]) -> Result<Vec<Op>, Classified> {
+/// 返回 ops 与最后一条实际写入原文的信封序号：采集位置只能推进到该条为止，
+/// 不得越过同批中原文尚未写入的内容。
+fn raw_ops(envelopes: &[RawEnvelope]) -> Result<(Vec<Op>, Option<usize>), Classified> {
     let mut ops = Vec::new();
+    // 推进界线：最后一条实际写入原文的信封序号。一旦遇到写不进原文的条目
+    // （无 Document 部分或无法定位身份）即冻结：其后即使有信封写入了原文，
+    // 界线也不得越过前面尚未写入原文的内容。
+    let mut bound = None;
+    let mut sealed = false;
     for (index, envelope) in envelopes.iter().enumerate() {
         let Some(part) = envelope
             .parts
             .iter()
             .find(|part| part.role == PartRole::Document)
         else {
+            sealed = true;
             continue;
         };
         let located = envelope
@@ -565,8 +740,12 @@ fn raw_ops(envelopes: &[RawEnvelope]) -> Result<Vec<Op>, Classified> {
             .clone()
             .unwrap_or_else(|| envelope.locator.clone());
         let Some(identity) = document_identity(&located) else {
+            sealed = true;
             continue;
         };
+        if !sealed {
+            bound = Some(index);
+        }
         IdentityKey::parse(&identity).map_err(|_| classified(ErrorClass::Permanent, "identity"))?;
         let alias = format!("p{index}");
         ops.push(Op::Ensure {
@@ -589,7 +768,95 @@ fn raw_ops(envelopes: &[RawEnvelope]) -> Result<Vec<Op>, Classified> {
             },
         });
     }
-    Ok(ops)
+    Ok((ops, bound))
+}
+
+/// 适配成功后补写原文：按批处理时，适配成功的内容同样须由程序写入原文快照。
+/// 取文语义与 `raw_ops` 一致（Document 部分、Staged body、按定位符身份落资源），
+/// 但与适配产物合入同一变更集：身份已 Ensure 的复用其别名，未 Ensure 的以独立
+/// 别名补 Ensure，避免与 `p0`/`d{n}` 等别名冲突。无法定位身份的信封跳过——
+/// 不编造原文，也不以派生内容代替原文；同一身份只补一份。
+/// 返回推进界线：最后一条实际写入原文的信封序号。一旦遇到写不进原文的信封
+/// （无 Document 部分、无法定位身份或别名冲突）即冻结，其后写入的原文不再
+/// 前移界线——采集位置不得越过尚未写入原文的内容。同一身份在批内重复出现
+/// 不算空隙（该内容已写入）。
+fn append_raw_ops(
+    ops: &mut Vec<Op>,
+    task: &strata_model::AccessTask,
+    envelopes: &[RawEnvelope],
+) -> Result<Option<usize>, Classified> {
+    let mut alias_of_identity: BTreeMap<String, String> = BTreeMap::new();
+    let mut used_aliases: BTreeSet<String> = BTreeSet::new();
+    let mut raw_written: BTreeSet<String> = BTreeSet::new();
+    let mut bound = None;
+    let mut sealed = false;
+    for op in ops.iter() {
+        if let Op::Ensure { identity, r#as, .. } = op {
+            alias_of_identity.insert(identity.clone(), r#as.clone());
+            used_aliases.insert(r#as.clone());
+        }
+    }
+    for (index, envelope) in envelopes.iter().enumerate() {
+        let Some(part) = envelope
+            .parts
+            .iter()
+            .find(|part| part.role == PartRole::Document)
+        else {
+            sealed = true;
+            continue;
+        };
+        let located = envelope
+            .final_locator
+            .clone()
+            .unwrap_or_else(|| envelope.locator.clone());
+        let Some(identity) = document_identity(&located) else {
+            sealed = true;
+            continue;
+        };
+        IdentityKey::parse(&identity).map_err(|_| classified(ErrorClass::Permanent, "identity"))?;
+        let alias = match alias_of_identity.get(&identity) {
+            Some(alias) => alias.clone(),
+            None => {
+                let alias = format!("raw{index}");
+                if !used_aliases.insert(alias.clone()) {
+                    sealed = true;
+                    continue;
+                }
+                alias_of_identity.insert(identity.clone(), alias.clone());
+                let mut labels = BTreeMap::new();
+                labels.insert("source".to_string(), task.source_id.as_str().to_string());
+                ops.push(Op::Ensure {
+                    identity: identity.clone(),
+                    ns: None,
+                    labels,
+                    r#as: alias.clone(),
+                });
+                alias
+            }
+        };
+        if raw_written.insert(identity) {
+            ops.push(Op::PutFacet {
+                target: Target::Alias(alias),
+                kind: FacetKind::Raw,
+                variant: None,
+                body: Body::Staged {
+                    part: part.bytes.clone(),
+                },
+                media_type: Some(part.media_type.clone()),
+                lineage: LineageInput {
+                    inputs: Vec::new(),
+                    params_hash: "raw".into(),
+                },
+            });
+        }
+        if !sealed {
+            // 重复身份的内容已在本批写入（就是前一条本身），前缀无空隙，
+            // 界线同样前移。不前移的话，最后一条若是重复项（置顶项、双发），
+            // 本批被封口，下一轮从同一位置重取同一页，永久卡住。
+            bound = Some(index);
+        }
+    }
+    Ok(bound)
 }
 
 /// 文档身份键：URL 与接口按 `url:`，推送频道按 `ext:push:`。
@@ -676,7 +943,7 @@ async fn adapted_ops(
     pipeline: &Value,
     initial: bool,
     resource: Option<&Rid>,
-) -> Result<(Vec<Op>, Vec<FollowRequest>), Classified> {
+) -> Result<(Vec<Op>, Vec<FollowRequest>, bool), Classified> {
     let pipeline = expand_pipeline_bindings(pipeline, &state.snapshot)?;
     let rules =
         parse_pipeline(&pipeline).map_err(|error| classified(error.class(), error.to_string()))?;
@@ -703,8 +970,7 @@ async fn adapted_ops(
         }
     }
     let admission = Admission::from_value(&merged_admission(&state.snapshot, task, module))
-        .map_err(|error| classified(error.class(), error.to_string()))?;
-    let prism = state.prism.clone();
+        .map_err(|error| classified(error.class(), error.to_string()))?;    let prism = state.prism.clone();
     let detector = if prism.is_some() {
         DetectorChoice::Prism
     } else {
@@ -800,14 +1066,9 @@ async fn adapted_ops(
                         .expect("ocr 挂载 spec 已前置校验"),
                 )
             };
-            let (derived, _) = processors::apply_ocr(
-                &ops,
-                &ocr_mounts,
-                &mut memo,
-                &engine_of,
-                &resolve,
-            )
-            .map_err(|error| classified(error.class(), error.to_string()))?;
+            let (derived, _) =
+                processors::apply_ocr(&ops, &ocr_mounts, &mut memo, &engine_of, &resolve)
+                    .map_err(|error| classified(error.class(), error.to_string()))?;
             derived_count += derived.len();
             ops.extend(derived);
         }
@@ -835,14 +1096,15 @@ async fn adapted_ops(
             })
             .collect();
         let mut memo = adapters::FactorMemo::new();
-        let (derived, _) = adapters::apply_factors(&ops, &factor_mounts, &mut memo, as_of.as_deref())
-            .map_err(|error| classified(error.class(), error.to_string()))?;
+        let (derived, _) =
+            adapters::apply_factors(&ops, &factor_mounts, &mut memo, as_of.as_deref())
+                .map_err(|error| classified(error.class(), error.to_string()))?;
         let factor_count = derived.len();
         ops.extend(derived);
         state.events.factor_ready(task, factor_count);
     }
     stamp_source(&mut ops, task.source_id.as_str());
-    Ok((ops, output.follows))
+    Ok((ops, output.follows, output.range_complete))
 }
 
 /// 从管道规则里抽取 content-processor 挂载：run 与 run_if_accepts 都算挂载，
@@ -868,7 +1130,10 @@ fn processor_mounts(rules: &[adapters::Rule]) -> Vec<Mount> {
             {
                 continue;
             }
-            mounts.push(Mount { id: id.clone(), spec });
+            mounts.push(Mount {
+                id: id.clone(),
+                spec,
+            });
         }
     }
     mounts
@@ -922,25 +1187,81 @@ fn merged_admission(snapshot: &Snapshot, task: &AccessTask, module: &Value) -> V
     let Some(map) = admission.as_object_mut() else {
         return admission;
     };
-    if map.contains_key("initialBackfill") {
-        return admission;
-    }
-    let Some(quota) = plan_quota(snapshot, task) else {
-        return admission;
-    };
-    let per_run = quota.get("perRunItems").cloned().filter(|v| !v.is_null());
-    let max_age = quota.get("maxAge").cloned().filter(|v| !v.is_null());
-    if per_run.is_some() || max_age.is_some() {
-        let mut backfill = Map::new();
-        if let Some(limit) = per_run {
-            backfill.insert("limit".into(), limit);
+    // 回填额度只在信源没自带时由计划额度补；本次任务的区间与上限始终生效，
+    // 因为那是操作者为这一次明确给出的范围，不该被长期声明吃掉。
+    if !map.contains_key("initialBackfill") {
+        if let Some(quota) = plan_quota(snapshot, task) {
+            let per_run = quota.get("perRunItems").cloned().filter(|v| !v.is_null());
+            let max_age = quota.get("maxAge").cloned().filter(|v| !v.is_null());
+            if per_run.is_some() || max_age.is_some() {
+                let mut backfill = Map::new();
+                if let Some(limit) = per_run {
+                    backfill.insert("limit".into(), limit);
+                }
+                if let Some(age) = max_age {
+                    backfill.insert("maxAge".into(), age);
+                }
+                map.insert("initialBackfill".into(), Value::Object(backfill));
+            }
         }
-        if let Some(age) = max_age {
-            backfill.insert("maxAge".into(), age);
-        }
-        map.insert("initialBackfill".into(), Value::Object(backfill));
     }
+    apply_task_limit(map, task);
+    apply_task_range(map, task);
     admission
+}
+
+/// 把本次任务的条目上限写进准入：`limit` 覆盖声明里的回填额度。
+///
+/// 区间（`since`/`until`）另由 [`apply_task_range`] 写入，因为即使在信源自带
+/// `initialBackfill` 的分支里也要生效，两者分开处理。
+fn apply_task_limit(map: &mut Map<String, Value>, task: &strata_model::AccessTask) {
+    let Some(limit) = task.limit else {
+        return;
+    };
+    let mut backfill = map
+        .get("initialBackfill")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    backfill.insert("limit".into(), Value::from(limit));
+    map.insert("initialBackfill".into(), Value::Object(backfill));
+}
+
+/// 把本次任务的业务时间区间写进准入。
+///
+/// 不写进 `initialBackfill`：那个字段只在首轮生效，而补历史可能连续多轮。
+/// 区间对本次执行的每一批都生效，所以单独两个键。
+fn apply_task_range(map: &mut Map<String, Value>, task: &strata_model::AccessTask) {
+    if let Some(since) = task.since.as_deref().filter(|text| !text.trim().is_empty()) {
+        map.insert("since".into(), Value::from(since));
+    }
+    if let Some(until) = task.until.as_deref().filter(|text| !text.trim().is_empty()) {
+        map.insert("until".into(), Value::from(until));
+    }
+}
+
+/// 该缘由的任务是否应生成跟进（详情页）任务。
+///
+/// 判据是「这次执行取回的是列表页，正文在详情页上」：
+///   - `Schedule`：周期采集，列表→详情；
+///   - `Manual`：使用方下达的采集（含平台的任务下达与「按指定网址取一次」），
+///     同样从列表开始，正文同样在详情页。原先只认 `Schedule`，后果是
+///     平台下发的手动采集**永远拿不到正文**——采集成功、入库正文只有摘要，
+///     两侧都不报错。手动触发不该比周期调度拿到更差的内容；
+///   - `Detail`：详情任务自身取回的页面若仍是列表（分页），继续跟进。
+///
+/// 补历史（backfill）任务在入队时已带 `Detail` 缘由的详情跟进，
+/// 不经本函数重复展开。
+///
+/// `Follow` 自身不再产生下一层跟进（避免自我复制）；
+/// `RenderUpgrade` / `Replay` 的目标已经是详情页或既有快照，不产生新跟进。
+fn allows_follow(reason: strata_model::TaskReason) -> bool {
+    matches!(
+        reason,
+        strata_model::TaskReason::Schedule
+            | strata_model::TaskReason::Manual
+            | strata_model::TaskReason::Detail
+    )
 }
 
 fn detail_budget(module: &Value) -> usize {
@@ -989,6 +1310,14 @@ fn follow_tasks(
                 batch_key: None,
                 pipeline: None,
                 vectorize: false,
+                single_locator: false,
+                // 跟随页是同一次采集的延续，沿用父任务的轨道。
+                track: task.track,
+                // 区间也沿用父任务：跟随页里的条目同属本次范围，换一套边界会
+                // 让同一次补历史的各页收进不同区间的条目。
+                since: task.since.clone(),
+                until: task.until.clone(),
+                limit: None,
                 generation: task.generation,
             },
             identity: follow.identity.clone(),
@@ -1043,6 +1372,84 @@ fn classified(class: ErrorClass, message: impl Into<String>) -> Classified {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// 一条按日常追加下达的最小任务，供准入合并的用例使用。
+    fn admission_task(url: &str) -> strata_model::AccessTask {
+        strata_model::AccessTask {
+            task_id: strata_model::TaskId::new("t_range").unwrap(),
+            source_id: strata_model::SourceId::new("source/demo").unwrap(),
+            plan_id: None,
+            accessor: "accessor/http".into(),
+            locator: strata_model::Locator::Url {
+                url: url.into(),
+            },
+            spec: Value::Object(Map::new()),
+            reason: strata_model::TaskReason::Manual,
+            priority: 0,
+            queue: strata_model::QueueName::Free,
+            lease_until: strata_model::Timestamp::now(),
+            attempt: 0,
+            batch_key: None,
+            pipeline: None,
+            vectorize: false,
+            single_locator: false,
+            track: strata_model::Track::Backfill,
+            since: None,
+            until: None,
+            limit: None,
+            generation: 1,
+        }
+    }
+
+    /// 区间条件必须进入准入：只记在操作动作里会让「带了区间、跑了、按默认额度取」
+    /// 看起来正常，而这正是补历史最需要避免的静默失效。
+    #[test]
+    fn task_range_reaches_the_admission() {
+        let snapshot = snapshot_with(Vec::new());
+        let mut task = admission_task("https://example.com/feed");
+        task.since = Some("2025-01-01T00:00:00Z".into());
+        task.until = Some("2025-12-31T00:00:00Z".into());
+        task.limit = Some(10);
+        let module = json!({"admission": {}});
+        let admission = Admission::from_value(&merged_admission(&snapshot, &task, &module))
+            .expect("准入可解析");
+        assert_eq!(
+            admission.since,
+            Some(Timestamp::parse("2025-01-01T00:00:00Z").unwrap())
+        );
+        assert_eq!(
+            admission.until,
+            Some(Timestamp::parse("2025-12-31T00:00:00Z").unwrap())
+        );
+        assert_eq!(admission.backfill_limit, Some(10));
+    }
+
+    /// 信源声明自带 initialBackfill 时，本次任务的区间与上限仍要生效：
+    /// 那是操作者为这一次明确给出的范围，不该被长期声明吃掉。
+    #[test]
+    fn task_range_overrides_declared_initial_backfill() {
+        let snapshot = snapshot_with(Vec::new());
+        let mut task = admission_task("https://example.com/feed");
+        task.since = Some("2025-06-01T00:00:00Z".into());
+        task.limit = Some(3);
+        let module = json!({"admission": {"initialBackfill": {"limit": 500}}});
+        let admission = Admission::from_value(&merged_admission(&snapshot, &task, &module))
+            .expect("准入可解析");
+        assert!(admission.since.is_some());
+        assert_eq!(admission.backfill_limit, Some(3), "本次上限应压过声明");
+    }
+
+    /// 没有区间时准入不带边界：日常追加不受影响。
+    #[test]
+    fn daily_task_has_no_range() {
+        let snapshot = snapshot_with(Vec::new());
+        let task = admission_task("https://example.com/feed");
+        let module = json!({"admission": {}});
+        let admission = Admission::from_value(&merged_admission(&snapshot, &task, &module))
+            .expect("准入可解析");
+        assert!(admission.since.is_none());
+        assert!(admission.until.is_none());
+    }
 
     fn snapshot_with(modules: Vec<(String, Value)>) -> Snapshot {
         Snapshot {
@@ -1111,7 +1518,11 @@ mod tests {
         ]))
         .unwrap();
         let mounts = processor_mounts(&rules);
-        assert_eq!(mounts.len(), 4, "三条规则各取挂载（spec 不同）+ 未知因子挂载");
+        assert_eq!(
+            mounts.len(),
+            4,
+            "三条规则各取挂载（spec 不同）+ 未知因子挂载"
+        );
         assert!(mounts.iter().any(|mount| mount.id == "factor/text-density"));
         let factor = mounts
             .iter()
@@ -1119,8 +1530,288 @@ mod tests {
             .expect("因子挂载应被抽取");
         assert_eq!(factor.spec["band"], "x");
         // 只有 adapter 组件时不产生挂载：未挂载不跑，不进默认热路径。
-        let adapter_only =
-            parse_pipeline(&json!([{"run": ["adapter/html-list"]}])).unwrap();
+        let adapter_only = parse_pipeline(&json!([{"run": ["adapter/html-list"]}])).unwrap();
         assert!(processor_mounts(&adapter_only).is_empty());
+    }
+
+    /// 按批处理时适配成功的内容仍须写入原文快照：与适配产物合并后，
+    /// 已 Ensure 的身份复用别名落 Raw；新身份补 Ensure（带 source 标签）；
+    /// 没有 Document 部分就不编造原文。
+    #[test]
+    fn adapted_batch_still_writes_raw_snapshot() {
+        use strata_model::{PartRef, RawPart, Transport};
+
+        fn document_envelope(url: &str, bytes: &[u8]) -> RawEnvelope {
+            RawEnvelope {
+                envelope_id: strata_model::EnvelopeId::new("env-1").unwrap(),
+                locator: Locator::Url { url: url.into() },
+                final_locator: None,
+                transport: Transport {
+                    protocol: "https".into(),
+                    status: Some(200),
+                    headers: Vec::new(),
+                    started_at: Timestamp::now(),
+                    duration: std::time::Duration::from_secs(1),
+                    bytes_in: bytes.len() as u64,
+                    not_modified: false,
+                    render_level: None,
+                    engine: None,
+                    receipt_id: None,
+                },
+                parts: vec![RawPart {
+                    part_id: strata_model::PartId::new("part-1").unwrap(),
+                    role: PartRole::Document,
+                    media_type: "text/html".into(),
+                    charset: None,
+                    locator: None,
+                    bytes: PartRef::from_bytes(bytes),
+                    meta: Map::new(),
+                }],
+                cursor_candidate: None,
+                signals: Default::default(),
+            }
+        }
+
+        fn test_task(locator: &str) -> strata_model::AccessTask {
+            strata_model::AccessTask {
+                task_id: TaskId::new("t1").unwrap(),
+                source_id: SourceId::new("src/blog").unwrap(),
+                plan_id: None,
+                accessor: "http".into(),
+                locator: Locator::Url {
+                    url: locator.into(),
+                },
+                spec: Value::Object(Map::new()),
+                reason: TaskReason::Manual,
+                priority: 0,
+                queue: QueueName::Push,
+                lease_until: Timestamp::now(),
+                attempt: 1,
+                batch_key: None,
+                pipeline: None,
+                vectorize: false,
+                single_locator: false,
+                track: strata_model::Track::Forward,
+                since: None,
+                until: None,
+                limit: None,
+                generation: 1,
+            }
+        }
+
+        // 身份已被适配产物 Ensure（别名 p0）：原文落到同一资源，不重复 Ensure。
+        let task = test_task("https://example.com/a");
+        let mut ops = vec![Op::Ensure {
+            identity: "url:https://example.com/a".into(),
+            ns: None,
+            labels: BTreeMap::new(),
+            r#as: "p0".into(),
+        }];
+        append_raw_ops(
+            &mut ops,
+            &task,
+            &[document_envelope("https://example.com/a", b"html")],
+        )
+        .unwrap();
+        assert_eq!(ops.len(), 2, "不应重复 Ensure");
+        assert!(matches!(
+            &ops[1],
+            Op::PutFacet {
+                kind: FacetKind::Raw,
+                target: Target::Alias(alias),
+                body: Body::Staged { .. },
+                ..
+            } if alias == "p0"
+        ));
+
+        // 身份未 Ensure：补 Ensure（独立别名，避免与 p0/d{n} 冲突）后再落 Raw。
+        let mut ops = Vec::new();
+        let envelope = document_envelope("https://example.com/b", b"html");
+        append_raw_ops(&mut ops, &task, std::slice::from_ref(&envelope)).unwrap();
+        assert_eq!(ops.len(), 2);
+        assert!(matches!(
+            &ops[0],
+            Op::Ensure { r#as, labels, .. } if r#as == "raw0"
+                && labels.get("source").map(String::as_str) == Some("src/blog")
+        ));
+        assert!(matches!(
+            &ops[1],
+            Op::PutFacet {
+                kind: FacetKind::Raw,
+                target: Target::Alias(alias),
+                ..
+            } if alias == "raw0"
+        ));
+
+        // 没有 Document 部分就不编造原文。
+        let mut envelope = document_envelope("https://example.com/c", b"html");
+        envelope.parts.clear();
+        let mut ops = Vec::new();
+        append_raw_ops(&mut ops, &task, std::slice::from_ref(&envelope)).unwrap();
+        assert!(ops.is_empty(), "无 Document 部分时不得写入任何内容");
+    }
+
+    /// 一批里既有已写入原文的内容、也有尚未写入原文的内容（无 Document 部分或
+    /// 无法定位身份）时，采集位置的推进界线必须停在最后一条实际写入原文的信封，
+    /// 不得按页末游标越过未写入的条目（阶段 04 冻结约定）。
+    #[test]
+    fn mixed_batch_bounds_raw_write_index() {
+        use strata_model::{PartRef, RawPart, Transport};
+
+        fn envelope_with(url: &str, document: bool, cursor: Value) -> RawEnvelope {
+            let parts = if document {
+                vec![RawPart {
+                    part_id: strata_model::PartId::new("part-1").unwrap(),
+                    role: PartRole::Document,
+                    media_type: "text/html".into(),
+                    charset: None,
+                    locator: None,
+                    bytes: PartRef::from_bytes(b"html"),
+                    meta: Map::new(),
+                }]
+            } else {
+                Vec::new()
+            };
+            RawEnvelope {
+                envelope_id: strata_model::EnvelopeId::new("env-1").unwrap(),
+                locator: Locator::Url { url: url.into() },
+                final_locator: None,
+                transport: Transport {
+                    protocol: "https".into(),
+                    status: Some(200),
+                    headers: Vec::new(),
+                    started_at: Timestamp::now(),
+                    duration: std::time::Duration::from_secs(1),
+                    bytes_in: 4,
+                    not_modified: false,
+                    render_level: None,
+                    engine: None,
+                    receipt_id: None,
+                },
+                parts,
+                cursor_candidate: Some(cursor),
+                signals: Default::default(),
+            }
+        }
+
+        // 第二条无法写入（无 Document 部分）时界线停在第 0 条之后……
+        let envelopes = [
+            envelope_with("https://example.com/a", true, json!({"i": 0})),
+            envelope_with("https://example.com/missing", false, json!({"i": 1})),
+        ];
+        let (ops, last_raw) = raw_ops(&envelopes).unwrap();
+        assert_eq!(last_raw, Some(0), "推进界线应停在最后一条写入原文的信封");
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            Op::PutFacet {
+                kind: FacetKind::Raw,
+                ..
+            }
+        )));
+        let (bounded, complete) = bound_cursor(&envelopes, last_raw);
+        assert_eq!(bounded, Some(json!({"i": 0})));
+        assert_ne!(
+            bounded,
+            envelopes.last().unwrap().cursor_candidate,
+            "不得按页末游标越过尚未写入原文的条目"
+        );
+        assert!(!complete, "批内末尾有未写入条目时前缀不完整，应封口");
+
+        // 情形二：中间夹着尚未写入原文的内容、其后又有写成了原文的内容。
+        // 界线必须冻结在空隙之前（第 0 条），不得因其后写入成功而越过中间
+        // 尚未写入原文的条目。
+        let envelopes = [
+            envelope_with("https://example.com/a", true, json!({"i": 0})),
+            envelope_with("https://example.com/missing", false, json!({"i": 1})),
+            envelope_with("https://example.com/b", true, json!({"i": 2})),
+        ];
+        let (_, last_raw) = raw_ops(&envelopes).unwrap();
+        assert_eq!(last_raw, Some(0), "界线不得越过中间尚未写入原文的条目");
+        let (bounded, complete) = bound_cursor(&envelopes, last_raw);
+        assert_eq!(bounded, Some(json!({"i": 0})));
+        assert!(!complete);
+
+        // 空隙在最前：其后即使有写成了原文的，界线同样不得越过空隙。
+        // （此前这里预期界线可推进到最后一条写入原文的信封，即越过尚未写入
+        // 原文的第 0 条——该预期不符合阶段 04 冻结约定，已更正。）
+        let envelopes = [
+            envelope_with("https://example.com/missing", false, json!({"i": 0})),
+            envelope_with("https://example.com/b", true, json!({"i": 1})),
+        ];
+        let (_, last_raw) = raw_ops(&envelopes).unwrap();
+        assert_eq!(last_raw, None);
+        assert_eq!(bound_cursor(&envelopes, last_raw), (None, false));
+
+        // 整批都写不进原文：没有推进界线。
+        let envelopes = [envelope_with(
+            "https://example.com/missing",
+            false,
+            json!({"i": 0}),
+        )];
+        let (ops, last_raw) = raw_ops(&envelopes).unwrap();
+        assert_eq!(last_raw, None);
+        assert!(ops.is_empty());
+        assert_eq!(bound_cursor(&envelopes, last_raw), (None, false));
+
+        // 整批都写入原文：界线随最后一条，前缀完整，不封口。
+        let envelopes = [
+            envelope_with("https://example.com/a", true, json!({"i": 0})),
+            envelope_with("https://example.com/b", true, json!({"i": 1})),
+        ];
+        let (_, last_raw) = raw_ops(&envelopes).unwrap();
+        assert_eq!(last_raw, Some(1));
+        assert_eq!(
+            bound_cursor(&envelopes, last_raw),
+            (Some(json!({"i": 1})), true)
+        );
+    }
+
+    /// 批式提交的跨批封口：一批内出现未写入原文的条目后，其后批次即使写入
+    /// 原文，也不得把采集位置推进到该条之后。
+    #[test]
+    fn sealed_batches_stop_advancing_cursor() {
+        let mut last = None;
+        let mut sealed = false;
+
+        // 第一批完全写入：游标照常提交并推进 last_raw_cursor。
+        assert_eq!(
+            batch_commit_cursor(&mut last, &mut sealed, Some(json!({"i": 0})), true),
+            Some(json!({"i": 0}))
+        );
+        // 第二批内夹着未写入的条目（前缀不完整）：以本批界线收口后封口。
+        assert_eq!(
+            batch_commit_cursor(&mut last, &mut sealed, Some(json!({"i": 1})), false),
+            Some(json!({"i": 1}))
+        );
+        assert!(sealed);
+        // 其后批次虽写入原文，但游标一律 None，且 last_raw_cursor 停在界线。
+        assert_eq!(
+            batch_commit_cursor(&mut last, &mut sealed, Some(json!({"i": 3})), true),
+            None
+        );
+        assert_eq!(
+            batch_commit_cursor(&mut last, &mut sealed, None, true),
+            None
+        );
+        assert_eq!(last, Some(json!({"i": 1})), "结算游标不得越过未写入条目");
+
+        // 整批无游标且批内本就有未写入条目：同样封口，且不清空既有界线。
+        let mut last = Some(json!({"i": 0}));
+        let mut sealed = false;
+        assert_eq!(
+            batch_commit_cursor(&mut last, &mut sealed, None, false),
+            None
+        );
+        assert!(sealed);
+        assert_eq!(last, Some(json!({"i": 0})));
+
+        // 从未出现空隙时始终不封口，游标照常推进。
+        let mut last = None;
+        let mut sealed = true;
+        assert_eq!(
+            batch_commit_cursor(&mut last, &mut sealed, Some(json!({"i": 9})), true),
+            None,
+            "已封口后不得再推进"
+        );
     }
 }

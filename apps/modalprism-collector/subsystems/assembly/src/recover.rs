@@ -12,16 +12,80 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use config::{LoadOptions, Snapshot};
 
-/// 加载配置；配置目录不可加载时尝试用出厂快照恢复。
+/// 启动时的配置检查结果。
 ///
-/// 无论走哪条路径，成功后都会把已下线目录从 live 配置与出厂基线里移走：否则下次
-/// 恢复出厂又会把历史垃圾复制回来。
-pub(super) fn load_or_recover(
+/// 检查阶段只读：不修改配置目录，也不创建数据目录。之所以分开，是因为
+/// 「同一份数据只由一个进程写入」要求写入权必须先于任何一次写；而恢复失败路径
+/// 又要求校验不过时不留数据目录。两者同时成立的前提，就是先把只读判断做完。
+pub(super) enum Inspection {
+    /// 配置可加载，直接使用。
+    Ready(Snapshot),
+    /// 配置不可加载，但出厂快照本身可加载：恢复在取得写入权之后执行。
+    ///
+    /// 带出厂快照的系统配置：恢复后会使用它，启动前的存储位置校验要按它判断。
+    NeedsRecovery(Box<Snapshot>),
+}
+
+impl Inspection {
+    /// 启动时将生效的系统配置。
+    ///
+    /// 恢复模式下取出厂快照的那一份：它已经通过校验，恢复后就是实际生效的配置，
+    /// 因此可以在取写入权之前就用它做存储位置校验。
+    pub(super) fn system(&self) -> &serde_json::Value {
+        match self {
+            Inspection::Ready(snapshot) => &snapshot.system,
+            Inspection::NeedsRecovery(snapshot) => &snapshot.system,
+        }
+    }
+}
+
+/// 只读检查：能否直接启动，或需要（且能够）用出厂快照恢复。
+///
+/// 失败时不写任何文件：调用方据此在创建数据目录之前就退出。
+pub(super) fn inspect(
+    data: &Path,
+    config_dir: &Path,
+    options: &LoadOptions,
+) -> Result<Inspection, config::Error> {
+    match config::validate_with_warnings(config_dir, options) {
+        Ok((snapshot, warnings)) => {
+            log_warnings(&warnings);
+            Ok(Inspection::Ready(snapshot))
+        }
+        Err(error) => {
+            tracing::error!(detail = %error, "配置目录校验失败，尝试用出厂快照恢复");
+            let factory = data.join("factory").join("config");
+            if !factory.is_dir() {
+                tracing::error!(reason = "出厂快照不存在", "无法恢复，拒绝启动");
+                return Err(error);
+            }
+            // 出厂快照自身不可加载时不必再取写入权：恢复必然失败。
+            match config::validate(&factory, options) {
+                Ok(snapshot) => Ok(Inspection::NeedsRecovery(Box::new(snapshot))),
+                Err(reason) => {
+                    tracing::error!(reason = %reason, "出厂快照恢复失败");
+                    Err(error)
+                }
+            }
+        }
+    }
+}
+
+/// 执行检查结论：必要时恢复配置，然后完成退役清理。
+///
+/// 只应在取得数据目录写入权之后调用——本函数会改配置目录。
+pub(super) fn apply(
+    inspection: Inspection,
     data: &Path,
     config_dir: &Path,
     options: &LoadOptions,
 ) -> Result<Snapshot, config::Error> {
-    let snapshot = load(data, config_dir, options)?;
+    let snapshot = match inspection {
+        Inspection::Ready(snapshot) => snapshot,
+        Inspection::NeedsRecovery(_) => recover_from_factory(data, config_dir, options)?,
+    };
+    // 退役清理：加载器会跳过已下线目录，但「跳过」不等于「清理」——留在目录里
+    // 就会跟着出厂基线一起被复制回去，恢复出厂永远清不干净。
     let factory = data.join("factory").join("config");
     let moved = retire(data, config_dir) + retire(data, &factory);
     if moved > 0 {
@@ -30,31 +94,33 @@ pub(super) fn load_or_recover(
     Ok(snapshot)
 }
 
-fn load(data: &Path, config_dir: &Path, options: &LoadOptions) -> Result<Snapshot, config::Error> {
+/// 用出厂快照覆盖配置目录后重新加载。
+///
+/// 恢复失败时落到重新校验：校验给出的就是原配置的错误，调用方据此看到的是
+/// 「配置哪里坏了」，而不是恢复过程中的中间失败。
+fn recover_from_factory(
+    data: &Path,
+    config_dir: &Path,
+    options: &LoadOptions,
+) -> Result<Snapshot, config::Error> {
+    let restored = match restore(data, config_dir, options) {
+        Ok(()) => true,
+        Err(reason) => {
+            tracing::error!(reason = %reason, "出厂快照恢复失败");
+            false
+        }
+    };
     match config::validate_with_warnings(config_dir, options) {
         Ok((snapshot, warnings)) => {
             log_warnings(&warnings);
+            if restored {
+                tracing::warn!("已用出厂快照恢复配置目录，原配置已备份到数据目录的 backup 下");
+            }
             Ok(snapshot)
         }
         Err(error) => {
-            tracing::error!(detail = %error, "配置目录校验失败，尝试用出厂快照恢复");
-            match restore(data, config_dir, options) {
-                Ok(()) => match config::validate_with_warnings(config_dir, options) {
-                    Ok((snapshot, warnings)) => {
-                        log_warnings(&warnings);
-                        tracing::warn!("已用出厂快照恢复配置目录，原配置已备份到数据目录的 backup 下");
-                        Ok(snapshot)
-                    }
-                    Err(error) => {
-                        tracing::error!(detail = %error, "恢复出厂快照后仍不可加载");
-                        Err(error)
-                    }
-                },
-                Err(reason) => {
-                    tracing::error!(reason = %reason, "出厂快照恢复失败");
-                    Err(error)
-                }
-            }
+            tracing::error!(detail = %error, "恢复出厂快照后仍不可加载");
+            Err(error)
         }
     }
 }

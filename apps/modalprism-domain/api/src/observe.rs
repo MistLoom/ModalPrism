@@ -85,6 +85,17 @@ async fn run_retention(state: &AppState) -> Result<(), ApiError> {
         .unwrap_or(500)
         .clamp(10, 5_000) as usize;
     state.store.trim_documents("health_history", keep).await?;
+    // 幂等记录只保证「同一次写请求重放」的窗口，不是业务数据：过了窗口再重放
+    // 应按新请求处理。不清理会无界增长，且每行都带完整响应体。
+    let idempotency_days = crate::settings::value(state, "retention.idempotencyDays")
+        .await?
+        .as_i64()
+        .unwrap_or(1)
+        .clamp(1, 30);
+    let idempotency_cutoff = (now - time::Duration::days(idempotency_days))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default();
+    state.store.prune_idempotent(&idempotency_cutoff).await?;
     Ok(())
 }
 

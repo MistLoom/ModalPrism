@@ -2,17 +2,18 @@
 
 mod api;
 mod derive;
-pub mod events;
 mod error;
+pub mod events;
+mod exclusive;
 mod execute;
 mod listen;
 mod plans;
 mod queue;
 mod recover;
 mod stage;
-mod transport;
 /// 工具面的单次采集：取数 → 识别 → 适配 → 落库/返回。
 pub mod tools;
+mod transport;
 
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
@@ -31,9 +32,10 @@ use strata_model::{
 
 pub use api::{
     CommitterStatus, ContentCounts, ContentFilter, ContentPurgeReport, EgressCheck, EgressStatus,
-    QueueState, RoundOutcome, RunOutcome, StoragePaths, SweepReport, Upstream,
+    QueueState, RoundOutcome, RunOutcome, StoragePaths, SweepReport, TaskRange, Upstream,
 };
 pub use error::{Error, invalid_input};
+pub use exclusive::DataLock;
 pub use listen::{serve_proxy, serve_push};
 pub use plans::{
     GateReport, capacities, dry_run_migration_gate, flush_interval, snapshot_interval,
@@ -50,7 +52,7 @@ pub mod domain {
     pub use planner::SourceStatus;
     pub use strata_client::{TaskFilter, TaskPage, TaskRow, TaskStats, known_reason, known_status};
     pub use strata_model::{
-        AccessTask, ChangeSet, CommitResult, QueueName, Rid, TaskId, Timestamp,
+        AccessTask, ChangeSet, CommitResult, QueueName, Rid, TaskId, Timestamp, Track,
     };
 }
 
@@ -86,17 +88,29 @@ pub struct Services {
     prism: Mutex<Option<Arc<dyn adapters::Prism>>>,
     /// 作业事件出口（raw.ready / normalized.ready / job.failed / job.cancelled）。
     pub events: events::EventBus,
+    /// 数据目录的独占写锁：同一份数据只允许由一个采集服务进程写入。
+    /// 停机时显式交还写入权，随 Services 一起释放。
+    data_lock: exclusive::DataLock,
 }
 
 impl Services {
     pub async fn open(data: &Path, config_dir: &Path, binds: Binds) -> Result<Arc<Self>, Error> {
         let load_options = LoadOptions::from_process();
-        // 配置不可加载时先尝试用出厂快照自愈；仍失败才拒绝启动。
-        let snapshot = recover::load_or_recover(data, config_dir, &load_options)?;
-        strata_client::check_storage(&snapshot.system, data).map_err(Error::new)?;
-        require_loopback(binds.http)?;
+        // 阶段 01（01-15）：同一份数据只允许由一个采集服务进程写入。顺序是
+        // 「只读检查 → 存储位置校验 → 取得写入权 → 才允许写」：前两步不落任何文件，
+        // 因此校验不过时不会留下数据目录；写入权拿到之后才做配置恢复与退役清理，
+        // 避免两个进程在取锁之前就并发改数据目录。
+        let inspection = recover::inspect(data, config_dir, &load_options)?;
+        strata_client::check_storage(inspection.system(), data).map_err(Error::new)?;
+        // 阶段 01（01-17）：HTTP 监听允许非环回地址以支持跨机部署；
+        // 写接口的服务令牌由 API 层 service_token_guard 按监听地址强制。
+        // 代理与推送端口仍要求环回，避免无意间对外暴露。
         require_loopback(binds.proxy)?;
         require_loopback(binds.push)?;
+        // 到这里能判定的都判定完了，确实要写数据目录才取独占锁。拿不到说明已有
+        // 进程在写，短命令应发到那个进程，而不是再拉起一份写出两套结果。
+        let data_lock = exclusive::DataLock::acquire(data)?;
+        let snapshot = recover::apply(inspection, data, config_dir, &load_options)?;
         let config = Arc::new(ConfigStore::open(config_dir, load_options.clone())?);
         let opening = policy_of(&snapshot.system);
         let strata = Arc::new(Strata::open(data, Options::from_system(&snapshot.system)?).await?);
@@ -141,6 +155,7 @@ impl Services {
             browser_program: Mutex::new(PathBuf::from(browser)),
             prism: Mutex::new(None),
             events: events::EventBus::new(),
+            data_lock,
         }))
     }
 
@@ -197,7 +212,15 @@ impl Services {
 
     pub async fn shutdown(&self) -> Result<(), Error> {
         self.planner.shutdown(Timestamp::now()).await?;
+        // 停机即交还写入权：同一进程重新拉起时不能被自己的锁挡住，
+        // 其他进程也能在本次工作结束后接手这份数据。
+        self.data_lock.release();
         Ok(())
+    }
+
+    /// 数据目录当前是否由本进程独占写入。
+    pub fn holds_write_lock(&self) -> bool {
+        self.data_lock.is_held()
     }
 
     pub(crate) fn fetch_state(&self, timeout: Duration) -> FetchState {

@@ -150,7 +150,10 @@ mod tests {
         let seen: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
         let sink_seen = Arc::clone(&seen);
         assert!(bus.set_sink(Arc::new(move |event, payload| {
-            sink_seen.lock().unwrap().push((event.to_string(), payload.clone()));
+            sink_seen
+                .lock()
+                .unwrap()
+                .push((event.to_string(), payload.clone()));
         })));
 
         let task = sample_task();
@@ -208,6 +211,11 @@ mod tests {
             batch_key: None,
             pipeline: None,
             vectorize: false,
+            single_locator: false,
+            track: strata_model::Track::Forward,
+            since: None,
+            until: None,
+            limit: None,
             generation: 1,
         }
     }

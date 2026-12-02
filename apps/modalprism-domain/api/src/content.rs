@@ -39,7 +39,10 @@ pub fn routes() -> Router<Shared> {
             get(get_facet_variant),
         )
         // 二进制流另起一段路径：静态段与 `{variant}` 同层注册会互相遮挡。
-        .route("/content/items/{contentId}/blobs/{kind}", get(get_blob_kind))
+        .route(
+            "/content/items/{contentId}/blobs/{kind}",
+            get(get_blob_kind),
+        )
         .route(
             "/content/items/{contentId}/blobs/{kind}/{variant}",
             get(get_blob_variant),
@@ -51,6 +54,8 @@ pub fn routes() -> Router<Shared> {
         .route("/content/items/purge", post(purge_items))
         .route("/content/snapshots", get(list_snapshots))
         .route("/content/replays", post(create_replay))
+        // 阶段 09：已保存原文的重新识别。加工任务，不是采集任务。
+        .route("/content/process", post(create_process))
 }
 
 #[derive(Debug, Deserialize)]
@@ -77,6 +82,12 @@ struct ListQuery {
     /// RFC3339。只返回 `createdAt` 严格晚于该时刻的条目。
     #[serde(default)]
     since: Option<String>,
+    /// 是否返回精确总数。缺省不算，需要时分页只按 `nextCursor` 判断还有没有下一页。
+    ///
+    /// 精确总数要扫全部 facet 去重，几十万条时单次要十几秒。列表页用它只为显示
+    /// 「共 N 条」，而那个数字对翻页没有作用——按游标翻到底即可。
+    #[serde(default)]
+    with_total: Option<bool>,
 }
 
 fn parse_since(raw: Option<&str>) -> Result<Option<String>, ApiError> {
@@ -128,7 +139,8 @@ fn content_where(
 
 /// 列表投影用的具名结构变体：承载标题与摘要，必须逐个取。
 /// 顺序即优先序：同一份内容有多种结构时，取靠前的一种作为主类型。
-const NAMED_STRUCT_VARIANTS: &[&str] = &["article", "hotlist", "item", "discovery", "page", "jsonld"];
+const NAMED_STRUCT_VARIANTS: &[&str] =
+    &["article", "hotlist", "item", "discovery", "page", "jsonld"];
 
 /// 内容面的种类：判断「这条资源是不是内容」与类型徽标都以此为准。
 const CONTENT_KINDS: &[FacetKind] = &[
@@ -211,8 +223,45 @@ fn content_facets(row: &Value) -> Vec<String> {
     out
 }
 
-fn has_content(row: &Value) -> bool {
+/// 一行投影是否算「有已保存原文」。
+///
+/// 与 `has_content` 的区别：不要求具名结构面。只存了原始面（raw/html/text 等）
+/// 的行也算——重新识别的对象正是「已保存原文、尚未识别成内容」的资源。
+fn has_saved_raw(row: &Value) -> bool {
     !content_facets(row).is_empty()
+}
+
+/// 一行投影是否算「一条内容」。
+///
+/// 判据是「有正文面」：`md` 或 `text`，或只有原文面（`raw`）。
+/// `md`/`text` 表示详情页已取回并抽出正文；只有 `raw` 表示原文已落地、
+/// 尚未识别——它同样是使用方可查询的数据资产，停用信源后尤其不能
+/// 从列表里消失，否则「停用保留原文」在查询侧无从验证。
+///
+/// 为什么不能只要求「有结构面」：详情页跟进会先写一条只有 `struct:discovery`
+/// 的资源（标题、摘要、链接都在，但没有正文），正文要等跟进任务跑完才写入。
+/// 只看结构面会让这条中间态通过，使用方读到「有标题、无正文」的条目，
+/// 落库时因缺正文被拒——表现是「采集侧明明有内容，使用方一条都进不来」。
+fn has_content(row: &Value) -> bool {
+    let facets = content_facets(row);
+    let ok = facets.iter().any(|item| {
+        item == "md"
+            || item.starts_with("md:")
+            || item == "text"
+            || item.starts_with("text:")
+            || item == "raw"
+            || item.starts_with("raw:")
+    });
+    if !ok {
+        // 判据一旦判错，表现是「采集侧有内容、使用方一条都取不到」，
+        // 而日志里没有任何线索。留一条可见记录，把实际面摆出来。
+        let keys: Vec<&str> = row
+            .as_object()
+            .map(|map| map.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        tracing::debug!(keys = ?keys, "内容列表跳过了没有正文的行");
+    }
+    ok
 }
 
 /// 主结构面：标题、摘要与「主类型」都从这里取。
@@ -259,13 +308,10 @@ fn content_query(
             include_tombstoned: status == Some("tombstoned"),
         };
     }
-    has_facets.push(FacetSelector {
-        kind: FacetKind::Struct,
-        variant: Some("article".into()),
-        fields: Vec::new(),
-    });
-    // 文章与热榜二选一：有任一结构面即算内容；这里用查询后过滤，避免 AND 语义。
-    has_facets.clear();
+    // 正文判定交给结果侧的 `has_content`（md/text/raw 任一即算）：
+    // `has_facets` 是 AND 语义，表达不出「md 或 raw」，在查询层硬性要求 md
+    // 会把只存了原文的资源排除在列表之外——停用信源后尤其如此，
+    // 「停用保留原文」在查询侧就无从验证。
     StrataQuery {
         from: QueryFrom::Resources,
         r#where,
@@ -571,7 +617,12 @@ pub(crate) async fn search_items_value(
     if text.is_empty() {
         return Err(ApiError::validation("query", "required", "关键词不能为空"));
     }
-    let limit = util::limit(map.get("limit").and_then(Value::as_u64).map(|v| v.to_string()).as_deref())?;
+    let limit = util::limit(
+        map.get("limit")
+            .and_then(Value::as_u64)
+            .map(|v| v.to_string())
+            .as_deref(),
+    )?;
     // 项目隔离与内容列表同一套规则：内容归属由自有信源派生。
     let mut ids: Vec<String> = crate::catalog::owned_source_ids(state, project_id)
         .await?
@@ -729,15 +780,22 @@ async fn list_items(
     } else {
         None
     };
-    let total = item_count(
-        &state,
-        search,
-        source.as_deref(),
-        status,
-        allowed_sources.as_deref(),
-        since.as_deref(),
-    )
-    .await?;
+    // 只在明确要求时算精确总数：它要扫全部 facet 去重，是这个接口唯一的重活。
+    let total = if query.with_total.unwrap_or(false) {
+        item_count(
+            &state,
+            search,
+            source.as_deref(),
+            status,
+            allowed_sources.as_deref(),
+            since.as_deref(),
+        )
+        .await?
+    } else {
+        // 不算总数时给出下限：已取到的条数。页面用 `nextCursor` 判断是否还有更多，
+        // 不靠这个数字，因此不需要它精确。
+        offset + items.len() + usize::from(more)
+    };
     Ok(util::ok(&page_total(items, next, total)))
 }
 
@@ -796,6 +854,100 @@ pub(crate) async fn detail_value(
 }
 
 /// 按 rid 取内容行，不做项目过滤；不存在返回 None。
+/// 某个已保存内容归属的信源编号。供重新识别确认「条目是否属于所给信源」。
+pub(crate) async fn row_source_id(state: &AppState, rid: &Rid) -> Result<Option<String>, ApiError> {
+    let Some(row) = row_of(state, rid).await? else {
+        return Ok(None);
+    };
+    Ok(row["sourceId"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            let labels = row["labels"].as_object()?;
+            labels
+                .get("source")
+                .or_else(|| labels.get("sourceId"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        }))
+}
+
+/// 某信源下已保存的内容清单，供「只给信源」的重新识别确定加工范围。
+///
+/// 只返回当前项目可见的条目：跨项目不可见的内容不应被本项目的任务加工到。
+///
+/// 必须分页取完。单页只取一批会把大信源的余下内容静默漏掉，而调用方看到的
+/// 是「已完成」——漏掉的正是它以为处理过的那些。`MAX_PAGES` 只是防失控的
+/// 上限，命中时明确报错，不静默截断。
+/// 按信源取「有已保存原文」的资源，供重新识别解析范围。
+///
+/// 按原文判据（struct 或原始面）过滤，不要求具名结构面。重新识别的对象恰恰
+/// 包括「已保存原文、尚未识别成内容」的资源——只存了 raw 的行被当成空壳
+/// 跳过，范围就永远解析不到，请求被误判为未就绪。
+///
+/// 必须分页取完。单页只取一批会把大信源的余下内容静默漏掉，而调用方看到的
+/// 是「已完成」——漏掉的正是它以为处理过的那些。`MAX_PAGES` 只是防失控的
+/// 上限，命中时明确报错，不静默截断。
+pub(crate) async fn raw_items(
+    state: &AppState,
+    source: &str,
+    project_id: &str,
+) -> Result<Vec<Value>, ApiError> {
+    const PAGE: u32 = 500;
+    const MAX_PAGES: usize = 200;
+    let mut out = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let spec = StrataQuery {
+            from: QueryFrom::Resources,
+            r#where: serde_json::from_value::<Expr>(json!({"eq": ["sourceId", source]})).ok(),
+            has_facets: Vec::new(),
+            select: content_select(),
+            expand: Vec::new(),
+            search: None,
+            as_of: None,
+            order_by: Vec::new(),
+            limit: Some(PAGE),
+            cursor: cursor.clone(),
+            include_tombstoned: false,
+        };
+        let page = state
+            .services
+            .strata()
+            .query(spec)
+            .await
+            .map_err(ApiError::from)?;
+        for row in page.rows.into_iter().filter(has_saved_raw) {
+            if assert_content_visible(state, &row, project_id)
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            out.push(json!({"id": row["rid"]}));
+        }
+        pages += 1;
+        match page.next_cursor {
+            Some(next) if pages < MAX_PAGES => cursor = Some(next),
+            Some(_) => {
+                // 到达遍历上限：明确报错，而不是把未处理的部分当成已完成。
+                return Err(ApiError::validation(
+                    "scope",
+                    "tooLarge",
+                    format!(
+                        "信源 {source} 的已保存原文超过单次可处理上限（{} 页 × {PAGE} 条），请改用 contentIds 分批指定",
+                        MAX_PAGES
+                    ),
+                ));
+            }
+            None => break,
+        }
+    }
+    Ok(out)
+}
+
 async fn row_of(state: &AppState, rid: &Rid) -> Result<Option<Value>, ApiError> {
     let spec = StrataQuery {
         from: QueryFrom::Resources,
@@ -820,6 +972,33 @@ async fn row_of(state: &AppState, rid: &Rid) -> Result<Option<Value>, ApiError> 
     Ok(row)
 }
 
+/// 同 `row_of`，但不要求具名结构面。
+///
+/// 重新识别的目标可以是只存了原文、尚未识别成内容的资源；
+/// 按 `row_of` 读取会把这类行判成「不存在」，加工在执行阶段整条失败。
+async fn row_of_saved(state: &AppState, rid: &Rid) -> Result<Option<Value>, ApiError> {
+    let spec = StrataQuery {
+        from: QueryFrom::Resources,
+        r#where: serde_json::from_value::<Expr>(json!({"eq": ["rid", rid.as_str()]})).ok(),
+        has_facets: Vec::new(),
+        select: content_select(),
+        expand: Vec::new(),
+        search: None,
+        as_of: None,
+        order_by: Vec::new(),
+        limit: Some(1),
+        cursor: None,
+        include_tombstoned: true,
+    };
+    let page = state
+        .services
+        .strata()
+        .query(spec)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(page.rows.into_iter().next())
+}
+
 /// 内容可见性门禁：项目隔离下，仅归属可见信源（本项目或共享）的内容可读；
 /// 无法归属（无 sourceId 或信源已删）的历史内容仅默认项目可见。
 async fn assert_content_visible(
@@ -839,10 +1018,7 @@ async fn assert_content_visible(
     // 两侧归一再比较，否则跨项目切换后详情会被误判为不可见。
     let slug = source_id.strip_prefix("source/").unwrap_or(source_id);
     let rows = crate::catalog::source_rows(state).await?;
-    match rows
-        .iter()
-        .find(|item| item["id"].as_str() == Some(slug))
-    {
+    match rows.iter().find(|item| item["id"].as_str() == Some(slug)) {
         Some(source) if crate::catalog::source_editable(source, project_id) => Ok(()),
         Some(_) => Err(ApiError::not_found("内容")),
         // 信源已删除：视为历史内容，仅默认项目可见。
@@ -972,9 +1148,7 @@ pub(crate) async fn facet_value(
         .get(&reference, false)
         .await
         .map_err(ApiError::from)?
-        .ok_or_else(|| {
-            ApiError::not_found(format!("{} 的 {} 面", rid.as_str(), kind.as_str()))
-        })?;
+        .ok_or_else(|| ApiError::not_found(format!("{} 的 {} 面", rid.as_str(), kind.as_str())))?;
     Ok(json!({
         "kind": kind.as_str(),
         "variant": reference.variant.clone(),
@@ -1043,9 +1217,7 @@ async fn read_blob(
         .get(&reference, false)
         .await
         .map_err(ApiError::from)?
-        .ok_or_else(|| {
-            ApiError::not_found(format!("{} 的 {} 面", rid.as_str(), kind.as_str()))
-        })?;
+        .ok_or_else(|| ApiError::not_found(format!("{} 的 {} 面", rid.as_str(), kind.as_str())))?;
     let bytes = match (facet.bytes, facet.text) {
         (Some(bytes), _) => bytes.to_vec(),
         (None, Some(text)) => text.into_bytes(),
@@ -1074,12 +1246,10 @@ async fn read_blob(
             .headers_mut()
             .insert(axum::http::header::CONTENT_TYPE, value);
     }
-    response
-        .headers_mut()
-        .insert(
-            axum::http::header::CACHE_CONTROL,
-            axum::http::HeaderValue::from_static("private, max-age=300"),
-        );
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("private, max-age=300"),
+    );
     Ok(response)
 }
 
@@ -1127,11 +1297,71 @@ pub(crate) async fn delivery_snapshot(
     content_id: &str,
     project_id: &str,
 ) -> Result<Value, ApiError> {
-    let rid = rid_of(content_id)?;
-    let row = read_row(state, &rid, project_id).await?;
     let names = source_names(state).await?;
-    let item = item_view(&row, &names);
-    let body = body_of(state, &rid).await?;
+    delivery_snapshot_with(state, content_id, project_id, &names).await
+}
+
+/// 同上，但信源名表由调用方给：批量场景下一次取好，不必每条重读配置目录。
+pub(crate) async fn delivery_snapshot_with(
+    state: &AppState,
+    content_id: &str,
+    project_id: &str,
+    names: &BTreeMap<String, String>,
+) -> Result<Value, ApiError> {
+    snapshot_core(state, content_id, project_id, names, false, 8000).await
+}
+
+/// 同 `delivery_snapshot_with`，但行读取不要求具名结构面。
+///
+/// 重新识别的目标可以是只存了原文的资源，读取时按「有已保存原文」判定。
+/// 正文不截断：加工的输入必须基于完整原文，8000 字符截断只用于送达包展示。
+pub(crate) async fn delivery_snapshot_saved(
+    state: &AppState,
+    content_id: &str,
+    project_id: &str,
+    names: &BTreeMap<String, String>,
+) -> Result<Value, ApiError> {
+    snapshot_core(state, content_id, project_id, names, true, usize::MAX).await
+}
+
+async fn snapshot_core(
+    state: &AppState,
+    content_id: &str,
+    project_id: &str,
+    names: &BTreeMap<String, String>,
+    saved_only: bool,
+    max_text: usize,
+) -> Result<Value, ApiError> {
+    let rid = rid_of(content_id)?;
+    let row = if saved_only {
+        let row = row_of_saved(state, &rid)
+            .await?
+            .ok_or_else(|| ApiError::not_found(rid.as_str()))?;
+        assert_content_visible(state, &row, project_id).await?;
+        row
+    } else {
+        read_row(state, &rid, project_id).await?
+    };
+    let item = item_view(&row, names);
+    let mut body = body_of(state, &rid).await?;
+    // 只存了原始面（raw）的资源：正文即原文本身。这类行正是重新识别的
+    // 主要对象——还没有识别出任何派生面，但原文已经落地。
+    if body.is_null() {
+        let reference = facet_ref(&rid, FacetKind::Raw, None);
+        if let Some(facet) = state
+            .services
+            .strata()
+            .get(&reference, false)
+            .await
+            .map_err(ApiError::from)?
+        {
+            if let Some(text) = facet.text {
+                body = json!({"kind": "raw", "text": text});
+            } else if let Some(value) = facet.value {
+                body = json!({"kind": "raw", "value": value});
+            }
+        }
+    }
     let text = body
         .get("text")
         .and_then(Value::as_str)
@@ -1142,15 +1372,38 @@ pub(crate) async fn delivery_snapshot(
                 .map(|value| value.to_string())
         })
         .unwrap_or_default();
+    // 原文链接的形态随来源而变：页面抓取在 `struct.url`，
+    // 订阅源与接口在 `struct.locator.url`。两处都认，否则订阅源条目的
+    // `sourceUrl` 为空，送达包会被使用方整批拒绝。
+    let link = struct_link(&item["struct"]);
     Ok(json!({
         "contentId": content_id,
         "title": item["title"],
         "summary": item["summary"],
         "sourceId": item["sourceId"],
         "sourceName": item["sourceName"],
-        "url": item.pointer("/struct/url").cloned().unwrap_or(Value::Null),
-        "text": text.chars().take(8000).collect::<String>(),
+        "url": link,
+        "text": text.chars().take(max_text).collect::<String>(),
+        // 结构化提示：订阅源与接口条目的标题、发布时间都在这里，
+        // 加工时按字段声明从这里取值，不必依赖正文。
+        "struct": item["struct"].clone(),
     }))
+}
+
+/// 从结构化数据里取原文链接。
+///
+/// 三种写法都出现过：`url`（页面抓取）、`locator.url`（订阅源与接口）、
+/// `hints.url`（适配器把它当提示字段写进去时）。任一为空即视为没有链接——
+/// 没有链接的条目不该被送达：使用方按来源网址判重，缺了会让同一内容反复入库。
+fn struct_link(struct_value: &Value) -> Value {
+    for path in ["/url", "/locator/url", "/hints/url"] {
+        if let Some(value) = struct_value.pointer(path) {
+            if value.as_str().is_some_and(|text| !text.trim().is_empty()) {
+                return value.clone();
+            }
+        }
+    }
+    Value::Null
 }
 
 async fn get_body(
@@ -1541,10 +1794,7 @@ async fn batch_items(
         }
     }
     let action = util::text(map, "action")?;
-    if !matches!(
-        action.as_str(),
-        "delete" | "addTags" | "removeTags"
-    ) {
+    if !matches!(action.as_str(), "delete" | "addTags" | "removeTags") {
         return Err(ApiError::validation(
             "action",
             "enum",
@@ -1690,6 +1940,590 @@ async fn list_snapshots(
         None
     };
     Ok(util::ok(&page_total(items, next, total)))
+}
+
+/// 阶段 09：对已保存原文重新识别。
+///
+/// 只做「请求是否具备执行条件」的检查：范围是否给出、范围内是否确实存在已保存
+/// 原文、指定的条目是否属于所给信源。任一不满足即按未就绪拒绝，不创建操作、
+/// 不发起采集、不改写任何采集位置。
+async fn create_process(
+    State(state): State<Shared>,
+    project: crate::ActiveProject,
+    Json(body): Json<Value>,
+) -> Result<Response, ApiError> {
+    let request = crate::content_process::parse(&body)?;
+
+    // 按范围查已保存原文。查不到就视为未就绪：没有原文可加工，也无从重新识别。
+    let resolved = resolve_process_targets(&state, &request, project.id()).await?;
+    if resolved.is_empty() {
+        return Err(ApiError::validation(
+            "scope",
+            "notReady",
+            "范围内没有已保存的原文，重新识别不执行",
+        ));
+    }
+
+    let run_id = crate::new_id("process");
+    let mut action = crate::content_process::action(&request, &run_id);
+    action["targets"] = json!(resolved);
+    action["project"] = json!(project.id());
+    // 结果送达地址随请求走：它与启用数据来源时登记的是同一处接收口，
+    // 不在这里另配一份，否则「谁在收结果」会有两个答案。
+    if let Some(url) = body
+        .get("ingestUrl")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        action["ingestUrl"] = json!(url);
+    }
+    if let Some(token) = body
+        .get("ingestToken")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        action["ingestToken"] = json!(token);
+    }
+    let operation = crate::operations::start(
+        &state,
+        "content.process",
+        vec![json!({"kind": "contentProcess", "id": run_id})],
+        action,
+    )
+    .await?;
+    Ok(accepted(&operation))
+}
+
+/// 阶段 09 / 07 的执行：对已保存原文抽取、判定并送达。
+///
+/// 与 `create_process` 的分工：那个只检查「请求是否具备执行条件并创建操作」，
+/// 这里做实际加工。两者分开是因为创建时不应阻塞在模型调用上。
+///
+/// 不重新采集、不改写任何采集位置：本函数只读已保存原文。
+pub(crate) async fn execute_process(
+    state: &AppState,
+    operation_id: &str,
+    action: &Value,
+) -> Result<Value, ApiError> {
+    if crate::operations::check_cancel(state, operation_id)
+        .await
+        .is_err()
+    {
+        return Err(ApiError::conflict("操作已取消"));
+    }
+    let project_id = action["project"].as_str().unwrap_or_default();
+    let caller_task_id = action["callerTaskId"].as_str().unwrap_or_default();
+    let data_source_id = action["dataSourceId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let plans = process_plans(action)?;
+    if plans.is_empty() {
+        return Err(ApiError::validation(
+            "types",
+            "required",
+            "未给出字段说明，无法按该类型抽取",
+        ));
+    }
+    let requirements = process_requirements(&plans);
+    let input = crate::process::ProcessInput {
+        operation_id: operation_id.to_string(),
+        caller_task_id: caller_task_id.to_string(),
+        data_source_id,
+        plans,
+        requirements,
+    };
+
+    let targets = action["targets"].as_array().cloned().unwrap_or_default();
+    // 信源名表只取一次：`delivery_snapshot` 内部每条都重读配置目录，
+    // 一次 50 条就要读 50 次，耗时随批量线性上涨。
+    let names = crate::content::source_names(state).await?;
+    let mut raws = Vec::with_capacity(targets.len());
+    for target in &targets {
+        if let Some(raw) = load_raw_content(state, target, project_id, &names).await? {
+            raws.push(raw);
+        }
+    }
+    if raws.is_empty() {
+        return Err(ApiError::validation(
+            "scope",
+            "notReady",
+            "范围内没有已保存的原文",
+        ));
+    }
+
+    let results = crate::process::run(state, &input, &raws).await;
+
+    // 识别结果以不可变版本追加到原文资源上：同一条原文的多次加工各自留档，
+    // 旧快照保留。写回不推进、不回退任何采集位置，也不碰已获取标记。
+    let mut applied = 0usize;
+    for (raw, result) in raws.iter().zip(results.iter()) {
+        let Some(package) = &result.package else {
+            continue;
+        };
+        let Some(gate) = &result.gate else {
+            continue;
+        };
+        let mut ops = Vec::new();
+        for (index, item) in package.items.iter().enumerate() {
+            let Some(verdict) = gate.items.get(index) else {
+                continue;
+            };
+            if !verdict.eligible {
+                continue;
+            }
+            let Some(data) = &item.data else {
+                continue;
+            };
+            ops.push(Op::PutFacet {
+                target: Target::Rid(rid_of(&raw.content_id)?),
+                kind: FacetKind::Struct,
+                variant: Some(item.item_type.clone().unwrap_or_else(|| "article".into())),
+                body: Body::Struct {
+                    value: data.clone(),
+                },
+                media_type: Some("application/json".into()),
+                lineage: LineageInput {
+                    inputs: Vec::new(),
+                    params_hash: format!("content-process/{operation_id}"),
+                },
+            });
+        }
+        if ops.is_empty() {
+            continue;
+        }
+        let changeset = ChangeSet {
+            producer: Producer {
+                module: "content-process".into(),
+                version: "1".into(),
+                config_generation: state.services.config_generation(),
+            },
+            idempotency_key: Some(format!("process-{operation_id}-{}", raw.content_id)),
+            ack: None,
+            ops,
+        };
+        state
+            .services
+            .strata()
+            .apply(changeset, ApplyOpts::default())
+            .await
+            .map_err(ApiError::from)?;
+        applied += 1;
+    }
+    if applied > 0 {
+        state
+            .services
+            .committer_flush()
+            .await
+            .map_err(ApiError::from)?;
+    }
+
+    // 送达地址取 action 里的接收口：它与启用数据来源时登记的是同一处，
+    // 不在此另配一份，否则「谁在收结果」会有两个答案。
+    let delivered = deliver_results(state, action, operation_id, &results).await;
+    Ok(json!({
+        "summary": crate::process::summarize(&results),
+        "applied": applied,
+        "delivery": delivered,
+    }))
+}
+
+/// 从请求里取出各类型的抽取声明。
+fn process_plans(action: &Value) -> Result<Vec<crate::extraction::ExtractionPlan>, ApiError> {
+    let Some(items) = action["types"].as_array() else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(object) = item.as_object() else {
+            continue;
+        };
+        let Some(fields) = object.get("fields") else {
+            continue;
+        };
+        let plan: crate::extraction::ExtractionPlan = serde_json::from_value(json!({
+            "itemType": object.get("type").cloned().unwrap_or(Value::Null),
+            "schemaVersion": object.get("schemaVersion").cloned().unwrap_or(Value::Null),
+            "fields": fields,
+        }))
+        .map_err(|error| {
+            ApiError::validation("types", "format", format!("fields 无法解析: {error}"))
+        })?;
+        out.push(plan);
+    }
+    Ok(out)
+}
+
+/// 由抽取声明推出必要字段：声明里出现的键即为该类型本次要求的数据结构。
+///
+/// 必要字段的最终判定仍在使用方一侧；这里只保证「声明了什么就校验什么」，
+/// 不替使用方决定哪些字段是必要的。
+fn process_requirements(
+    plans: &[crate::extraction::ExtractionPlan],
+) -> Vec<crate::processing::ItemRequirement> {
+    plans
+        .iter()
+        .map(|plan| crate::processing::ItemRequirement {
+            item_type: plan.item_type.clone(),
+            schema_version: plan.schema_version.clone(),
+            required_fields: plan.fields.iter().map(|f| f.key.clone()).collect(),
+        })
+        .collect()
+}
+
+/// 读一份已保存原文，转成抽取用的视图。
+///
+/// 原文有两种形态：页面抓取的 `raw`（正文在 `text`），订阅源与接口的 `struct`
+/// （标题与发布时间在 `hints`，摘要在 `summary`）。详情未跟进时 `text` 为空，
+/// 加工缺正文留在待审，不得把摘要写入 `text` 冒充全文。
+///
+/// `names` 由调用方一次取好传入：信源名表对整批是同一份，
+/// 每条各自去读配置目录会让耗时随批量线性上涨。
+async fn load_raw_content(
+    state: &AppState,
+    target: &Value,
+    project_id: &str,
+    names: &std::collections::BTreeMap<String, String>,
+) -> Result<Option<crate::process::RawContent>, ApiError> {
+    let Some(content_id) = target["contentId"].as_str() else {
+        return Ok(None);
+    };
+    let snapshot =
+        crate::content::delivery_snapshot_saved(state, content_id, project_id, names).await?;
+    // 结构化条目的原文是它的结构化数据本身：标题、发布时间在 `struct.hints`，
+    // 摘要是取到的最完整文字。字段声明里的路径按「提示对象的直接键」书写
+    // （`title`、`publishedAt`），因此这里把 `hints` 提到视图的顶层。
+    let hints = if target["hints"].is_null() {
+        let struct_value = &snapshot["struct"];
+        let inner = struct_value.pointer("/hints");
+        inner.cloned().unwrap_or_else(|| struct_value.clone())
+    } else {
+        target["hints"].clone()
+    };
+    // 正文只取已保存的全文，不把摘要填进 text：否则加工会把摘要标成高确定度正文。
+    let text = snapshot["text"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_default();
+    Ok(Some(crate::process::RawContent {
+        content_id: content_id.to_string(),
+        snapshot_id: snapshot["contentId"]
+            .as_str()
+            .unwrap_or(content_id)
+            .to_string(),
+        source_id: snapshot["sourceId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        source_url: snapshot["url"].as_str().unwrap_or_default().to_string(),
+        fingerprint: String::new(),
+        view: crate::extraction::RawView {
+            hints: if hints.is_null() { json!({}) } else { hints },
+            body: json!({
+                "text": text,
+                "title": snapshot["title"],
+                "summary": snapshot["summary"],
+            }),
+            source_url: snapshot["url"].as_str().unwrap_or_default().to_string(),
+        },
+    }))
+}
+
+/// 把加工结果送到使用方接收口。
+///
+/// 逐条送达：一条失败不影响其它条。接收口返回 2xx 才算成功（阶段 08）；
+/// 无论成败都不改动采集位置与已获取标记。
+async fn deliver_results(
+    state: &AppState,
+    action: &Value,
+    operation_id: &str,
+    results: &[crate::process::ContentResult],
+) -> Value {
+    let Some(url) = action["ingestUrl"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+    else {
+        // 未配置接收口时不假装送达：如实说明，交给调用方补配置。
+        return json!({"status": "skipped", "reason": "未配置结果接收口"});
+    };
+    let endpoint = crate::ingest_delivery::IngestEndpoint {
+        url: url.to_string(),
+        service_token: action["ingestToken"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+    };
+    let proxy = state.services.proxy_setting();
+    let mut accepted = 0usize;
+    let mut failed = Vec::new();
+    let total = results.len();
+    for (index, result) in results.iter().enumerate() {
+        let (Some(package), Some(gate)) = (&result.package, &result.gate) else {
+            continue;
+        };
+        // 全部项都不可送达时跳过请求：发出去也只会被拒，还会让使用方看到无意义的失败。
+        if !gate.items.iter().any(|item| item.eligible) {
+            failed.push(json!({
+                "contentId": result.content_id,
+                "reason": result.reason,
+            }));
+            continue;
+        }
+        // 幂等键按「任务编号 + 快照 + 项」派生：同一次任务的重试与补取必须命中同一个键，
+        // 接收侧才不会把重试当成新的一批。快照编号在同一次任务内可由多条内容共享，
+        // 缺了内容维度两个不同的结果包会撞键，第二个被接收侧当成重放丢弃。
+        let key = format!(
+            "ingest:{}:{}:{}",
+            package.caller_task_id, package.snapshot_id, result.content_id
+        );
+        let headers = crate::ingest_delivery::DeliveryHeaders::for_attempt(
+            Some(&package.data_source_id),
+            Some(&key),
+        );
+        match crate::ingest_delivery::deliver(&endpoint, &headers, package, gate, &proxy).await {
+            crate::ingest_delivery::DeliveryOutcome::Accepted { .. } => accepted += 1,
+            crate::ingest_delivery::DeliveryOutcome::NothingToSend => {
+                failed.push(json!({
+                    "contentId": result.content_id,
+                    "reason": "没有可送达的结果项",
+                }));
+            }
+            crate::ingest_delivery::DeliveryOutcome::Failed { status, reason } => {
+                failed.push(json!({
+                    "contentId": result.content_id,
+                    "status": status,
+                    "reason": reason,
+                }));
+            }
+        }
+        // 送达阶段占总耗时的大头（每次一次 HTTP 往返），进度按条推进。
+        if index % crate::process::PROCESS_CONCURRENCY == 0 {
+            let ratio = 0.5 + 0.5 * (index as f64 / total.max(1) as f64);
+            crate::operations::progress(state, &operation_id, ratio).await;
+        }
+    }
+    json!({"status": if failed.is_empty() { "accepted" } else { "partial" }, "accepted": accepted, "failed": failed})
+}
+///
+/// 同时给出 `sourceId` 与条目/快照编号时，这些编号必须属于该信源；有不属于的
+/// 即整次拒绝，而不是「只做能做的那些」——半途执行会让调用方以为全部生效。
+///
+
+/// 有已保存原文的全部内容编号。
+///
+/// 一次查询取全量，供批量加工时做 O(1) 判断：逐条查每次都要加载一份完整视图，
+/// 一批 50 条就是 150 次，在调用方看来就是「点了没反应」。
+///
+/// 「有已保存原文」包含两种形态：页面抓取落的 `raw` 数据面，
+/// 与订阅源/接口落的 `struct` 数据面（`discovery` 变体）。
+/// 这批内容里哪些有已保存原文。
+///
+/// 只查被点名的那几条，不拉全量：库里 facet 已有上万条，每次请求重建一个全集
+/// 会让提交耗时随库存增长——调用方看到的是「点了要等半分钟」，而其实只处理几十条。
+///
+/// 「有已保存原文」包含两种形态：页面抓取落的 `raw` 数据面，
+/// 与订阅源/接口落的 `struct` 数据面。只认前者会让订阅源条目全部被判没有原文。
+async fn saved_raw_ids(
+    state: &AppState,
+    wanted: &[Rid],
+    source: Option<&str>,
+    allowed_sources: Option<&[String]>,
+) -> Result<std::collections::HashSet<String>, ApiError> {
+    if wanted.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    // 按 rid 集合过滤：一次查询、索引命中，代价与库大小无关。
+    // 逐条查每条都要加载一份完整状态视图，几十条就会让提交涨到几十秒。
+    let wanted_ids: Vec<Value> = wanted
+        .iter()
+        .map(|rid| Value::String(rid.to_string()))
+        .collect();
+    // 归属与项目隔离一并下推到查询里：不属于所给信源、或不在项目可见信源
+    // 集合内的条目不在结果里，对调用方表现为「没有已保存原文」——
+    // 整批拒绝的语义由此实现，也避免跨项目内容的存在性通过报错泄露。
+    let mut predicates = vec![json!({"in": ["rid", wanted_ids]})];
+    if let Some(source) = source {
+        predicates.push(json!({"eq": ["sourceId", source]}));
+    }
+    if let Some(sources) = allowed_sources {
+        predicates.push(json!({"in": ["sourceId", sources]}));
+    }
+    let where_expr = if predicates.len() == 1 {
+        predicates.remove(0)
+    } else {
+        json!({"all": predicates})
+    };
+    let mut ids = std::collections::HashSet::new();
+    for kind in [FacetKind::Struct, FacetKind::Raw] {
+        let mut query = content_count_query(None, None, None, None, None, kind, None);
+        query.r#where = serde_json::from_value(where_expr.clone()).ok();
+        let result = state
+            .services
+            .strata()
+            .query(query)
+            .await
+            .map_err(ApiError::from)?;
+        for row in &result.rows {
+            let raw = row["rid"].as_str().unwrap_or_default();
+            if !raw.is_empty() {
+                ids.insert(raw.to_string());
+            }
+        }
+        if ids.len() == wanted.len() {
+            break;
+        }
+    }
+    Ok(ids)
+}
+
+async fn resolve_process_targets(
+    state: &Shared,
+    request: &crate::content_process::ProcessRequest,
+    project_id: &str,
+) -> Result<Vec<Value>, ApiError> {
+    let scope = &request.scope;
+    let mut out = Vec::new();
+
+    // 先把点名的编号解析成 rid，再按集合查「哪些有已保存原文」。
+    // 逐条查每条都要加载一份完整状态视图，一批几十条就会让提交涨到几十秒。
+    let mut parsed: Vec<(String, Rid)> = Vec::with_capacity(scope.content_ids.len());
+    for content_id in &scope.content_ids {
+        let rid = Rid::parse(content_id)
+            .map_err(|_| ApiError::validation("contentIds", "format", "内容标识无效"))?;
+        parsed.push((content_id.clone(), rid));
+    }
+    let rids: Vec<Rid> = parsed.iter().map(|(_, rid)| rid.clone()).collect();
+    // 项目隔离：点名的条目必须落在当前项目可见的信源集合内，跨项目内容的
+    // 存在性不得通过校验报错泄露。
+    let owned_sources: Option<Vec<String>> = if parsed.is_empty() {
+        None
+    } else {
+        Some(
+            crate::catalog::owned_source_ids(state, project_id)
+                .await?
+                .into_iter()
+                .collect(),
+        )
+    };
+    let saved = saved_raw_ids(
+        state,
+        &rids,
+        scope.source_id.as_deref(),
+        owned_sources.as_deref(),
+    )
+    .await?;
+
+    // 指定条目：逐个确认存在，并在给出信源时确认归属。
+    //
+    // 指定的条目里只要有一条没有已保存原文，就整次拒绝而不是「只加工能找到的」：
+    // 调用方指定的是精确清单，静默少做几条会让它以为全部生效，而漏掉的那几条
+    // 恰恰是最需要加工的内容（原文可能写入失败）。
+    let mut missing = Vec::new();
+    for (content_id, rid) in &parsed {
+        // 已保存原文有两种形态：页面抓取落 raw 数据面，订阅源与接口落结构化数据面。
+        // 只认 raw 会让订阅源的条目被判「没有已保存原文」——而那恰恰是资讯最主要的来源。
+        if !saved.contains(rid.as_str()) {
+            missing.push(content_id.clone());
+            continue;
+        }
+        // 归属由信源推导：归属校验已在 saved_raw_ids 的查询过滤里完成
+        // （不属于所给信源的条目不在结果集中，即整批拒绝），这里不逐条读。
+        let mut target = json!({"contentId": rid.to_string()});
+        if let Some(source) = &scope.source_id {
+            target["sourceId"] = json!(source);
+        }
+        out.push(target);
+    }
+    if !missing.is_empty() {
+        return Err(ApiError::validation(
+            "contentIds",
+            "noSavedRaw",
+            format!(
+                "以下内容没有已保存的原文，整次不执行：{}（已保存原文共 {} 条）",
+                missing.join(", "),
+                saved.len()
+            ),
+        ));
+    }
+
+    // 指定快照：快照编号只作为加工依据记录，实际仍读已保存原文。
+    let mut missing_snapshots = Vec::new();
+    for snapshot_id in &scope.snapshot_ids {
+        // 快照须真实存在，否则没有可加工的原文。
+        let Ok(version) = snapshot_id.parse::<u64>() else {
+            return Err(ApiError::validation(
+                "snapshotIds",
+                "format",
+                "快照标识无效",
+            ));
+        };
+        match snapshot_exists(state, version).await? {
+            // 未给出 sourceId 时省略该键：null 的归属字段会被送达包契约整批拒绝。
+            true => {
+                let mut target = json!({"snapshotId": snapshot_id});
+                if let Some(source) = &scope.source_id {
+                    target["sourceId"] = json!(source);
+                }
+                out.push(target);
+            }
+            false => missing_snapshots.push(snapshot_id.clone()),
+        }
+    }
+    if !missing_snapshots.is_empty() {
+        return Err(ApiError::validation(
+            "snapshotIds",
+            "notFound",
+            format!(
+                "以下快照不存在，整次不执行：{}",
+                missing_snapshots.join(", ")
+            ),
+        ));
+    }
+
+    // 只给信源：对该信源已保存的原文加工（含尚未识别成内容的原始面）。
+    if out.is_empty()
+        && let Some(source) = &scope.source_id
+    {
+        for row in crate::content::raw_items(state, source, project_id).await? {
+            out.push(json!({"contentId": row["id"], "sourceId": source}));
+        }
+    }
+
+    Ok(out)
+}
+
+/// 快照是否存在。
+///
+/// 按 seq 分页扫到目标或到底，而不是只扫最近一批：只扫最近若干条会把更早的
+/// 快照误判成「不存在」，而调用方据此会以为原文丢了。
+async fn snapshot_exists(state: &Shared, version: u64) -> Result<bool, ApiError> {
+    const PAGE: u32 = 2_000;
+    let mut after = 0u64;
+    loop {
+        let changes = state
+            .services
+            .strata()
+            .changes(after, Some(PAGE))
+            .await
+            .map_err(ApiError::from)?;
+        if changes.is_empty() {
+            return Ok(false);
+        }
+        if let Some(last) = changes.last() {
+            // 目标在本次页内。
+            if changes.iter().any(|change| change.snapshot == version) {
+                return Ok(true);
+            }
+            // 本页最后一条已越过目标：目标不存在。
+            if last.snapshot >= version {
+                return Ok(false);
+            }
+            after = last.snapshot;
+        }
+    }
 }
 
 async fn create_replay(
@@ -1927,7 +2761,9 @@ mod tests {
         assert!(parse_since(Some("   ")).is_err());
         assert!(parse_since(None).unwrap().is_none());
         assert_eq!(
-            parse_since(Some(" 2026-01-02T03:04:05Z ")).unwrap().as_deref(),
+            parse_since(Some(" 2026-01-02T03:04:05Z "))
+                .unwrap()
+                .as_deref(),
             Some("2026-01-02T03:04:05Z")
         );
     }

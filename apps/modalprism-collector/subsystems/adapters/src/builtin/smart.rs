@@ -19,9 +19,7 @@ use crate::model::{
     Quality,
 };
 use crate::prism::{Prism, prism_input};
-use crate::textutil::{
-    absolute_http, collapse_ws, locator_text, parse_published, url_identity,
-};
+use crate::textutil::{absolute_http, collapse_ws, locator_text, parse_published, url_identity};
 use crate::traits::{ContentAdapter, SearchAdapter};
 
 const ALLOWED: &[&str] = &[
@@ -158,7 +156,11 @@ impl SmartDiscover {
             true
         } else if let Some(prism) = &self.prism {
             prism
-                .scan_with(&text, &options.selectors, Some(&scan_limits(options.max_regions)))
+                .scan_with(
+                    &text,
+                    &options.selectors,
+                    Some(&scan_limits(options.max_regions)),
+                )
                 .await
                 .map(|outcome| {
                     outcome
@@ -192,7 +194,11 @@ impl SmartDiscover {
             }
         }
         if out.is_empty() && !options.strict() && !structured && !media.contains("html") {
-            for (rank, block) in text_blocks(&text).iter().take(options.max_items).enumerate() {
+            for (rank, block) in text_blocks(&text)
+                .iter()
+                .take(options.max_items)
+                .enumerate()
+            {
                 out.push(discovery_of_text(block, &input.locator, rank, options));
             }
         }
@@ -331,15 +337,41 @@ impl ContentAdapter for SmartContent {
     ) -> Result<ContentOutput, AdapterError> {
         let options = Options::parse(spec)?;
         let mut facets = Vec::new();
+        // 页面字段缺失的标记要带出回退分支：正文缺失时的标记在这里合并，
+        // 否则「本次少了哪一类数据」只算到一半就被下面的新构造覆盖。
+        let mut fallback_feedback = None;
         if let Some(prism) = &self.prism {
             facets = split_regions(prism.as_ref(), input, &options).await;
         }
         if facets.is_empty() {
-            // 回退：正文抽取 + 页面字段。两者都失败时仍返回空集，由上层记为能力受限。
+            // 回退：正文抽取 + 页面字段。
             let mut output = self.readability.adapt(input, &Value::Null).await?;
-            output
-                .facets
-                .extend(self.page.adapt(input, &Value::Null).await?.facets);
+            // 页面字段是附加信息（作者、分类等），抽取失败不能连累正文。
+            //
+            // 原实现用 `?` 传播：`page-fields` 遇到解析不了的页面（例如 HTML 里的
+            // 裸 `&` 让 XML 解析器报错）就让整个适配器返回 Err，正文一并丢弃，
+            // 上游只留下一条无正文的原文占位。正文已经抽好了，不该被附加字段拖死。
+            //
+            // 失败原因并入 feedback 的 missing 里：不引入日志依赖，也让上层能从
+            // 「本次少了哪一类数据」看出来，而不是彻底无信息。
+            let mut fallback_feedback = None;
+            let mut page_missing = Vec::new();
+            match self.page.adapt(input, &Value::Null).await {
+                Ok(page) => output.facets.extend(page.facets),
+                Err(_) => page_missing.push("page-fields".to_string()),
+            }
+            let mut feedback = output.feedback.take();
+            if !page_missing.is_empty() {
+                let mut merged = feedback.take().unwrap_or(Feedback {
+                    needs_render: None,
+                    quality: Quality::Empty,
+                    missing: Vec::new(),
+                });
+                merged.missing.extend(page_missing);
+                feedback = Some(merged);
+            }
+            output.feedback = feedback;
+            fallback_feedback = output.feedback.take();
             facets = output.facets;
         }
         let feedback = facets.is_empty().then(|| Feedback {
@@ -347,6 +379,15 @@ impl ContentAdapter for SmartContent {
             quality: Quality::Empty,
             missing: vec!["content".into()],
         });
+        let feedback = match (feedback, fallback_feedback) {
+            // 两侧都有标记时合并，而不是让正文缺失的标记覆盖页面字段的标记。
+            (Some(mut content_missing), Some(mut page_missing)) => {
+                content_missing.missing.append(&mut page_missing.missing);
+                Some(content_missing)
+            }
+            (Some(feedback), None) | (None, Some(feedback)) => Some(feedback),
+            (None, None) => None,
+        };
         Ok(ContentOutput {
             facets,
             links: Vec::new(),
@@ -369,7 +410,11 @@ async fn split_regions(
         return Vec::new();
     }
     let Ok(outcome) = prism
-        .scan_with(&text, &options.selectors, Some(&scan_limits(options.max_regions)))
+        .scan_with(
+            &text,
+            &options.selectors,
+            Some(&scan_limits(options.max_regions)),
+        )
         .await
     else {
         return Vec::new();
@@ -389,10 +434,7 @@ async fn split_regions(
             if hit.confidence < options.min_confidence {
                 continue;
             }
-            let Ok(region) = prism
-                .materialize(&text, &selectors, position, false)
-                .await
-            else {
+            let Ok(region) = prism.materialize(&text, &selectors, position, false).await else {
                 continue;
             };
             let Some(body) = region.get("text").and_then(Value::as_str) else {
@@ -584,10 +626,7 @@ fn discovery_of_text(block: &str, locator: &Locator, rank: usize, options: &Opti
         .find(|line| !line.trim().is_empty())
         .map(|line| collapse_ws(line.trim()))
         .unwrap_or_else(|| format!("第 {} 段", rank + 1));
-    let identity = format!(
-        "ext:item:{}",
-        strata_model::content_hash(block.as_bytes())
-    );
+    let identity = format!("ext:item:{}", strata_model::content_hash(block.as_bytes()));
     Discovery {
         locator: locator.clone(),
         identity: vec![identity],
@@ -651,7 +690,9 @@ fn hints_of(object: &Map<String, Value>, rank: usize) -> DiscoveryHints {
     }
     DiscoveryHints {
         title: raw_title.map(|title| collapse_ws(&title).chars().take(200).collect()),
-        published_at: published.as_deref().and_then(|raw| parse_published(raw, None, None)),
+        published_at: published
+            .as_deref()
+            .and_then(|raw| parse_published(raw, None, None)),
         author: pick(&["author", "authorName", "byline", "creator"]),
         summary: pick(&["summary", "description", "desc", "abstract", "excerpt"])
             .map(|text| text.chars().take(400).collect()),

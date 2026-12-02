@@ -220,10 +220,13 @@ async fn cli_tool(rest: Vec<String>) -> Result<(), assembly::Error> {
     if let Some(path) = file_value {
         payload.insert("file".to_string(), json!(path));
     }
-    let mut request = reqwest::Client::new()
-        .post(format!("{http}/api/v1/tools/{verb}"))
-        .header("x-modalprism-surface", "cli")
-        .json(&Value::Object(payload));
+    let mut request = with_write_headers(
+        reqwest::Client::new()
+            .post(format!("{http}/api/v1/tools/{verb}"))
+            .header("x-modalprism-surface", "cli")
+            .json(&Value::Object(payload)),
+        None,
+    );
     if let Some(project) = project {
         request = request.header("x-project-id", project);
     }
@@ -269,12 +272,15 @@ fn coerce(value: &str, kind: &str) -> Value {
     }
 }
 
-/// 运维透传：`api <path> [--method POST] [--body '<json>']`。不新增业务，只走既有端点。
+/// 运维透传：`api <path> [--method POST] [--body '<json>'] [--idempotency-key <键>]`。
+/// 不新增业务，只走既有端点。写请求默认每次生成新键；需要「同一次下达重试」时，
+/// 由调用方显式给出同一个 `--idempotency-key`，否则重试会被当成另一次独立写入。
 async fn cli_api(rest: Vec<String>) -> Result<(), assembly::Error> {
     let mut http = "http://127.0.0.1:17880".to_string();
     let mut method = "GET".to_string();
     let mut body: Option<Value> = None;
     let mut path: Option<String> = None;
+    let mut idempotency_key: Option<String> = None;
     let mut args = rest.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -288,6 +294,22 @@ async fn cli_api(rest: Vec<String>) -> Result<(), assembly::Error> {
                     .next()
                     .ok_or_else(|| assembly::Error::new("缺少参数值: --method"))?
                     .to_uppercase();
+            }
+            "--idempotency-key" => {
+                let key = args
+                    .next()
+                    .ok_or_else(|| assembly::Error::new("缺少参数值: --idempotency-key"))?;
+                wire::check_idempotency_key(&key).map_err(|reason| {
+                    assembly::Error::new(match reason {
+                        wire::KeyRejection::Missing => "幂等键不能为空".to_string(),
+                        wire::KeyRejection::Length => format!(
+                            "幂等键长度需要在 {} 到 {} 个字符之间",
+                            wire::IDEMPOTENCY_MIN,
+                            wire::IDEMPOTENCY_MAX
+                        ),
+                    })
+                })?;
+                idempotency_key = Some(key);
             }
             "--body" => {
                 let text = args
@@ -306,9 +328,16 @@ async fn cli_api(rest: Vec<String>) -> Result<(), assembly::Error> {
     let client = reqwest::Client::new();
     let request = match method.as_str() {
         "GET" => client.get(url),
-        "POST" => client.post(url).json(&body.unwrap_or(Value::Null)),
-        "PATCH" => client.patch(url).json(&body.unwrap_or(Value::Null)),
-        "DELETE" => client.delete(url),
+        // 阶段 01 约定：写请求须携带幂等键与请求编号，读请求不必。
+        "POST" => with_write_headers(
+            client.post(url).json(&body.unwrap_or(Value::Null)),
+            idempotency_key.as_deref(),
+        ),
+        "PATCH" => with_write_headers(
+            client.patch(url).json(&body.unwrap_or(Value::Null)),
+            idempotency_key.as_deref(),
+        ),
+        "DELETE" => with_write_headers(client.delete(url), idempotency_key.as_deref()),
         other => return Err(assembly::Error::new(format!("不支持的方法: {other}"))),
     };
     let response = request
@@ -1055,6 +1084,26 @@ struct ToolFailure {
     body: Value,
 }
 
+/// 阶段 01 约定：写请求必须携带 Idempotency-Key 与 X-Request-Id，跨机再带服务令牌。
+/// 规则与领域 API 的校验同源（`wire`），CLI 不再自己拼一份。
+///
+/// `key` 给出时沿用它（同一次下达的重试必须复用同一个键），缺省生成新键。
+fn with_write_headers(
+    request: reqwest::RequestBuilder,
+    key: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let key = match key {
+        Some(key) => key.to_string(),
+        None => wire::new_idempotency_key("cli"),
+    };
+    wire::stamp_write(
+        request,
+        &key,
+        &wire::new_request_id("req_cli"),
+        None,
+    )
+}
+
 /// 既有附加规则：POST /api/v1/tools/{verb}，CLI 入口标记（--file 允许）。
 async fn http_tool_call(
     base: &str,
@@ -1062,10 +1111,13 @@ async fn http_tool_call(
     verb: &str,
     payload: Value,
 ) -> Result<Value, ToolFailure> {
-    let mut request = reqwest::Client::new()
-        .post(format!("{base}/api/v1/tools/{verb}"))
-        .header("x-modalprism-surface", "cli")
-        .json(&payload);
+    let mut request = with_write_headers(
+        reqwest::Client::new()
+            .post(format!("{base}/api/v1/tools/{verb}"))
+            .header("x-modalprism-surface", "cli")
+            .json(&payload),
+        None,
+    );
     if !project.is_empty() {
         request = request.header("x-project-id", project);
     }

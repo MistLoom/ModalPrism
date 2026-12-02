@@ -689,10 +689,13 @@ async fn run_reset(
         // 内置资源与设置是运行底线：不管配置恢复成败都要重建，不能让系统落到
         // 「设置尚未初始化」或没有默认项目的裸状态。
         if let Err(error) = crate::settings::seed(state).await {
-            failed.push(json!({"domain": "userSettings", "code": error.code, "message": error.message}));
+            failed.push(
+                json!({"domain": "userSettings", "code": error.code, "message": error.message}),
+            );
         }
         if let Err(error) = crate::projects::seed(state).await {
-            failed.push(json!({"domain": "projects", "code": error.code, "message": error.message}));
+            failed
+                .push(json!({"domain": "projects", "code": error.code, "message": error.message}));
         }
         if failed.is_empty() {
             crate::observe::append_audit(

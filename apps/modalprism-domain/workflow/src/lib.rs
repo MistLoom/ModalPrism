@@ -15,7 +15,7 @@ mod render;
 mod spec;
 
 pub use error::{Error, Result};
-pub use http::{Reply, request as http_request};
+pub use http::{Redirects, Reply, request as http_request, request_with as http_request_with};
 pub use llm::complete as complete_model;
 pub use notify::deliver;
 pub use render::render as render_template;

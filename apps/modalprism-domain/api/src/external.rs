@@ -85,7 +85,9 @@ fn conventions() -> Value {
     json!({
         "headers": [
             {"name": "x-project-id", "optional": true, "note": "项目隔离；不传按默认项目处理。"},
-            {"name": "idempotency-key", "optional": true, "note": "非 GET 建议带上；同键重放返回首次结果。"},
+            {"name": "idempotency-key", "optional": false, "note": "写请求必带，8 至 200 个字符；同键同体重放返回首次结果。"},
+            {"name": "x-request-id", "optional": false, "note": "写请求必带，用于追踪单次调用；响应头会回带。"},
+            {"name": "authorization", "optional": true, "note": "跨机部署时带 Bearer 服务令牌；本机互访不需要。"},
             {"name": "if-match", "optional": false, "note": "修改、删除与状态切换必带，取上次响应的 ETag。"},
         ],
         "errors": "失败统一返回 error 对象：code、message、requestId、retryable、fieldErrors；requestId 可在日志页按关联号检索。",
@@ -236,9 +238,9 @@ fn quick_start(base: &str) -> Vec<Value> {
         }),
         json!({
             "title": "手动投递一批内容",
-            "body": "非 GET 请求请带 idempotency-key；成功返回 202 与 operationId。",
+            "body": "写请求请带 idempotency-key 与 x-request-id；成功返回 202 与 operationId。",
             "commands": [format!(
-                "curl -X POST {base}/delivery/jobs -H \"content-type: application/json\" -H \"idempotency-key: 3f6d2b\" -d \"{{\\\"contentIds\\\":[\\\"content_xxx\\\"],\\\"targets\\\":[{{\\\"kind\\\":\\\"endpoint\\\",\\\"id\\\":\\\"endpoint_xxx\\\"}}]}}\""
+                "curl -X POST {base}/delivery/jobs -H \"content-type: application/json\" -H \"idempotency-key: 3f6d2b1a\" -H \"x-request-id: req_manual_1\" -d \"{{\\\"contentIds\\\":[\\\"content_xxx\\\"],\\\"targets\\\":[{{\\\"kind\\\":\\\"endpoint\\\",\\\"id\\\":\\\"endpoint_xxx\\\"}}]}}\""
             )],
         }),
         json!({

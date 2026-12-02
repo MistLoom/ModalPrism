@@ -13,6 +13,7 @@ reqwest.workspace = true
 serde_json.workspace = true
 surface = { path = "../../../modalprism-domain/surface" }
 tokio = { workspace = true }
+wire.workspace = true
 
 [lints]
 workspace = true

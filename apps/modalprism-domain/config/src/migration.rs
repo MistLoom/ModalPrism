@@ -236,13 +236,17 @@ pub fn migrate_schedules_to_plans(dir: &Path, options: &LoadOptions) -> Result<u
         // 单一语义：迁移同时生成策略声明（行为基座）与引用它的计划，
         // 合计三份写入；任何一份缺失都让迁移不完整。
         let strategy_file = format!("strategies/{}.yaml", entry.slug);
-        let strategy_doc = synthesize_strategy(entry)
-            .ok_or_else(|| Error::Invalid(Diagnostics(vec![Diagnostic {
+        let strategy_doc = synthesize_strategy(entry).ok_or_else(|| {
+            Error::Invalid(Diagnostics(vec![Diagnostic {
                 file: entry.file.clone(),
                 line: 0,
                 message: format!("信源 {} 的 schedule 无法合成为策略", entry.slug),
-            }])))?;
-        writes.push(AtomicWrite::write(strategy_file, author::to_yaml(&strategy_doc)));
+            }]))
+        })?;
+        writes.push(AtomicWrite::write(
+            strategy_file,
+            author::to_yaml(&strategy_doc),
+        ));
         writes.push(AtomicWrite::write(
             format!("plans/{}.yaml", entry.slug),
             author::to_yaml(&plan_doc),

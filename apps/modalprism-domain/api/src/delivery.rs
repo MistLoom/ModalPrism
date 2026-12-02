@@ -37,7 +37,10 @@ static SWEEPER: OnceCell<()> = OnceCell::const_new();
 pub fn routes() -> Router<Shared> {
     Router::new()
         .route("/delivery/targets", get(list_targets))
-        .route("/delivery/endpoints", get(list_endpoints).post(create_endpoint))
+        .route(
+            "/delivery/endpoints",
+            get(list_endpoints).post(create_endpoint),
+        )
         .route(
             "/delivery/endpoints/{endpointId}",
             patch(update_endpoint).delete(delete_endpoint),
@@ -67,7 +70,10 @@ struct ListQuery {
 
 fn with_etag(mut body: Value, kind: &str, id: &str, version: i64) -> Value {
     if let Some(map) = body.as_object_mut() {
-        map.insert("etag".into(), Value::String(format!("{kind}-{id}-v{version}")));
+        map.insert(
+            "etag".into(),
+            Value::String(format!("{kind}-{id}-v{version}")),
+        );
     }
     body
 }
@@ -184,8 +190,8 @@ async fn list_endpoints(
 fn endpoint_fields(map: &Map<String, Value>) -> Result<Value, ApiError> {
     let name = util::non_empty(map, "name")?;
     let url = util::non_empty(map, "url")?;
-    let parsed = url::Url::parse(&url)
-        .map_err(|_| ApiError::validation("url", "format", "不是有效地址"))?;
+    let parsed =
+        url::Url::parse(&url).map_err(|_| ApiError::validation("url", "format", "不是有效地址"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(ApiError::validation("url", "scheme", "只接受 http/https"));
     }
@@ -214,7 +220,10 @@ async fn create_endpoint(
     doc["id"] = Value::String(id.clone());
     doc["createdAt"] = Value::String(now());
     doc["updatedAt"] = Value::String(now());
-    state.store.insert_document(ENDPOINT_KIND, &id, &doc).await?;
+    state
+        .store
+        .insert_document(ENDPOINT_KIND, &id, &doc)
+        .await?;
     Ok(util::created(&doc))
 }
 
@@ -261,9 +270,7 @@ async fn delete_endpoint(
         .store
         .delete_document(ENDPOINT_KIND, &endpoint_id)
         .await?;
-    Ok(util::ok(
-        &json!({"id": endpoint_id, "deleted": true}),
-    ))
+    Ok(util::ok(&json!({"id": endpoint_id, "deleted": true})))
 }
 
 fn parse_targets(value: Option<&Value>) -> Result<Vec<Value>, ApiError> {
@@ -311,16 +318,43 @@ async fn listener_sources(state: &AppState, listener: &Value) -> Vec<String> {
     let Some(entry) = entries.into_iter().find(|entry| entry.slug == id) else {
         return Vec::new();
     };
-    entry.doc["targets"]
-        .as_array()
-        .map(|targets| {
-            targets
-                .iter()
-                .filter_map(Value::as_str)
-                .map(|target| target.trim_start_matches("source/").to_string())
-                .collect()
-        })
+    // 计划只携带策略引用，目标信源在策略上（单一语义）。直接读计划声明的
+    // `targets` 会拿到空数组——那让规则永远匹配不到任何信源，投递一次都不触发，
+    // 而启用与采集两侧都显示正常。这里按引用解析到策略再取 targets；
+    // 计划上自带 targets 的旧写法仍然兼容。
+    if let Some(direct) = targets_of(&entry.doc["targets"]) {
+        return direct;
+    }
+    let strategy_ref = entry.doc["strategy"].as_str().unwrap_or_default();
+    let strategy_slug = strategy_ref.trim_start_matches("strategy/").to_string();
+    if strategy_slug.is_empty() {
+        return Vec::new();
+    }
+    config::entries(&state.config_dir, "strategy")
         .unwrap_or_default()
+        .into_iter()
+        .find(|item| item.slug == strategy_slug)
+        .and_then(|item| targets_of(&item.doc["targets"]))
+        .unwrap_or_default()
+}
+
+/// 把声明里的 targets 数组转成裸信源 slug 列表；不是数组时返回 None。
+fn targets_of(value: &Value) -> Option<Vec<String>> {
+    value.as_array().map(|targets| {
+        targets
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|target| target.trim_start_matches("source/").to_string())
+            .collect()
+    })
+}
+
+/// 测试入口：暴露 `listener_sources` 供集成测试核对解析结果。
+///
+/// 只做转发，不含额外逻辑——测试要验的正是生产实现本身。
+#[doc(hidden)]
+pub async fn listener_sources_for_test(state: &AppState, listener: &Value) -> Vec<String> {
+    listener_sources(state, listener).await
 }
 
 async fn listener_view(state: &AppState, listener: &Value) -> Value {
@@ -752,7 +786,11 @@ async fn create_job(
     util::unknown(map, &["contentIds", "targets", "note"])?;
     let content_ids = util::strings(map, "contentIds")?;
     if content_ids.is_empty() {
-        return Err(ApiError::validation("contentIds", "required", "至少选择一条内容"));
+        return Err(ApiError::validation(
+            "contentIds",
+            "required",
+            "至少选择一条内容",
+        ));
     }
     let targets = parse_targets(map.get("targets"))?;
     let note = util::optional_text(map, "note")?.unwrap_or_default();
@@ -808,10 +846,7 @@ pub async fn execute_manual(
         .as_str()
         .filter(|value| !value.is_empty())
         .unwrap_or(crate::projects::DEFAULT_PROJECT_ID);
-    let items = action["items"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let items = action["items"].as_array().cloned().unwrap_or_default();
     // items 未随 action 持久化时按内容标识重新取快照（恢复执行也走这里）。
     let mut snapshots = Vec::new();
     if items.is_empty() {
@@ -865,13 +900,16 @@ async fn run_record(
     for target in &targets {
         let kind = target["kind"].as_str().unwrap_or_default();
         let id = target["id"].as_str().unwrap_or_default();
-        if crate::operations::check_cancel(state, operation_id).await.is_err() {
+        if crate::operations::check_cancel(state, operation_id)
+            .await
+            .is_err()
+        {
             record["status"] = Value::String("cancelled".into());
             record["updatedAt"] = Value::String(now());
             return Ok(json!({"partial": false, "cancelled": true, "recordId": record["id"]}));
         }
         let started = std::time::Instant::now();
-        match deliver_target(state, kind, id, &items).await {
+        match deliver_target(state, kind, id, &items, record).await {
             Ok(output) => {
                 succeeded += 1;
                 results.push(json!({
@@ -919,6 +957,7 @@ async fn deliver_target(
     kind: &str,
     id: &str,
     items: &[Value],
+    record: &Value,
 ) -> Result<Value, ApiError> {
     match kind {
         "model" => {
@@ -956,26 +995,31 @@ async fn deliver_target(
             {
                 headers.push(("authorization".to_string(), format!("Bearer {token}")));
             }
-            let payload = json!({
-                "source": "ModalPrism",
-                "kind": "contentDelivery",
-                "title": record_title(items),
-                "items": items,
-            });
-            let reply = workflow::http_request(
-                "POST",
-                url,
-                &headers,
-                Some(payload.to_string()),
-                Duration::from_secs(20),
-                &state.services.proxy_setting(),
-            )
-            .await
-            .map_err(|error| ApiError::dependency(error.to_string()))?;
-            let text = reply
-                .ok("外部 API")
+            // 按内容分组逐包投递：包级归属字段描述单条内容，混批时拆成多包。
+            let payloads = endpoint_packages(record, items)?;
+            let mut sample = String::new();
+            let mut status = 200;
+            for payload in &payloads {
+                let reply = workflow::http_request(
+                    "POST",
+                    url,
+                    &headers,
+                    Some(payload.to_string()),
+                    Duration::from_secs(20),
+                    &state.services.proxy_setting(),
+                )
+                .await
                 .map_err(|error| ApiError::dependency(error.to_string()))?;
-            Ok(json!({"kind": "endpoint", "status": 200, "sample": text.chars().take(400).collect::<String>()}))
+                status = reply.status;
+                let text = reply
+                    .ok("外部 API")
+                    .map_err(|error| ApiError::dependency(error.to_string()))?;
+                sample = text.chars().take(400).collect();
+            }
+            Ok(
+                json!({"kind": "endpoint", "status": status, "sample": sample,
+                       "packages": payloads.len()}),
+            )
         }
         "channel" => {
             let outcome = crate::channels::deliver_to_channel(
@@ -996,12 +1040,102 @@ async fn deliver_target(
     }
 }
 
+/// 按阶段 02 的送达包契约组装一批结果。
+///
+/// 不能沿用「标题 + items」这种自行拼的形状：使用方按契约校验共用部分
+/// （`callerTaskId`、`dataSourceId`、`sourceUrl`、`snapshotId`、`deliveredAt`），
+/// 缺任一项就整批拒绝。自拼的包看起来发了，实际一条都进不去。
+///
+/// 包级共用字段描述的是**单条内容**的归属（resourceId、sourceUrl、snapshotId、
+/// contentFingerprint），因此按内容编号分组，每组各得一个包；混批投递多条
+/// 内容时逐包送达，其余条目才不会被接收侧归到第一条的资源之下。
+fn endpoint_packages(record: &Value, items: &[Value]) -> Result<Vec<Value>, ApiError> {
+    let caller_task_id = record["callerTaskId"].as_str().unwrap_or_default();
+    let data_source_id = record["dataSourceId"]
+        .as_str()
+        // 未声明数据来源时退回监听对象的信源编号：使用方按它核对归属，
+        // 缺了会让整批被拒，而「哪个来源」这类信息必须由使用方给。
+        .or_else(|| {
+            record
+                .pointer("/trigger/listener/id")
+                .and_then(Value::as_str)
+        })
+        .unwrap_or_default();
+
+    // 按内容编号分组，保持原有顺序。
+    let mut groups: Vec<Vec<&Value>> = Vec::new();
+    let mut group_of_content: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    for item in items {
+        let key = item["contentId"].as_str().unwrap_or_default().to_string();
+        match group_of_content.get(&key) {
+            Some(index) => groups[*index].push(item),
+            None => {
+                group_of_content.insert(key, groups.len());
+                groups.push(vec![item]);
+            }
+        }
+    }
+
+    let mut packages = Vec::with_capacity(groups.len());
+    for group in &groups {
+        let first = group[0];
+        let source_url = first["url"].as_str().unwrap_or_default().to_string();
+        let source_id = first["sourceId"].as_str().unwrap_or_default().to_string();
+        let resource_id = first["contentId"].as_str().unwrap_or_default().to_string();
+        // 快照编号取内容编号：同一份原文的多次识别共享同一个快照，
+        // 使用方据此判重，不必为每次投递生成新编号。
+        let snapshot_id = resource_id.clone();
+        let fingerprint = first["etag"].as_str().unwrap_or_default().to_string();
+
+        let mut result_items = Vec::new();
+        for item in group {
+            let item_id = format!("i{}", result_items.len() + 1);
+            let recognized = item["recognitions"].as_array().cloned().unwrap_or_default();
+            if recognized.is_empty() {
+                // 未识别出业务数据的快照仍要送达：使用方需要知道「取到了但没识别出」，
+                // 静默丢弃会让两边都以为漏收。类型留空由使用方判为无效项。
+                result_items.push(json!({
+                    "itemId": item_id,
+                    "schemaVersion": Value::Null,
+                    "data": Value::Null,
+                    "media": [],
+                    "confidence": Value::Null,
+                }));
+                continue;
+            }
+            for (sub, recognition) in recognized.iter().enumerate() {
+                result_items.push(json!({
+                    "itemId": format!("{item_id}-{sub}"),
+                    "type": recognition["type"],
+                    "schemaVersion": recognition["schemaVersion"],
+                    "data": recognition["data"],
+                    "media": recognition["media"].as_array().cloned().unwrap_or_default(),
+                    "confidence": recognition["confidence"],
+                }));
+            }
+        }
+
+        packages.push(json!({
+            "callerTaskId": caller_task_id,
+            "dataSourceId": data_source_id,
+            "sourceId": source_id,
+            "sourceUrl": source_url,
+            "resourceId": resource_id,
+            "contentFingerprint": fingerprint,
+            "snapshotId": snapshot_id,
+            "deliveredAt": now(),
+            "media": [],
+            "associations": [],
+            "items": result_items,
+        }));
+    }
+    Ok(packages)
+}
+
 fn record_title(items: &[Value]) -> String {
     if items.len() == 1 {
-        items[0]["title"]
-            .as_str()
-            .unwrap_or("内容投递")
-            .to_string()
+        items[0]["title"].as_str().unwrap_or("内容投递").to_string()
     } else {
         format!("内容投递 · {} 条", items.len())
     }
@@ -1119,7 +1253,10 @@ pub async fn auto_round(state: &AppState) -> Result<usize, ApiError> {
                 "content.delivered"
             },
             if bad { "warn" } else { "info" },
-            format!("自动投递{}：{rule_name}", if bad { "未完成" } else { "完成" }),
+            format!(
+                "自动投递{}：{rule_name}",
+                if bad { "未完成" } else { "完成" }
+            ),
             format!(
                 "{} 条内容 · 成功 {} / 失败 {}",
                 items.len(),

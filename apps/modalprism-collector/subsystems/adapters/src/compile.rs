@@ -41,6 +41,10 @@ pub struct Admission {
     pub published_after: Option<Duration>,
     pub backfill_limit: Option<u64>,
     pub backfill_max_age: Option<Duration>,
+    /// 本次执行的业务时间下界（含）。来自补历史任务的 `since`。
+    pub since: Option<Timestamp>,
+    /// 本次执行的业务时间上界（含）。来自补历史任务的 `until`。
+    pub until: Option<Timestamp>,
     /// 每轮上限：首轮之后每轮只能产出这么多条。
     pub per_run: Option<u64>,
     /// 每日上限：由调度器在派发前检查，这里只做解析。
@@ -74,11 +78,30 @@ impl Admission {
             published_after,
             backfill_limit,
             backfill_max_age,
+            since: optional_timestamp(value.get("since"))?,
+            until: optional_timestamp(value.get("until"))?,
             per_run: cap(value.get("perRun"))?,
             daily: cap(value.get("daily"))?,
             noise,
         })
     }
+}
+
+/// 可选的业务时间边界（RFC3339）。
+///
+/// 边界给错时按配置错误拒绝，不做「忽略这一侧」的降级：补历史的范围是操作者
+/// 明确给出的，静默放宽会让「按区间取」变成「按默认额度取」——条件看起来生效，
+/// 实际没有，而这正是补历史最需要避免的失败形态。
+fn optional_timestamp(value: Option<&Value>) -> Result<Option<Timestamp>, AdapterError> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let Some(text) = raw.as_str().map(str::trim).filter(|text| !text.is_empty()) else {
+        return Ok(None);
+    };
+    Timestamp::parse(text)
+        .map(Some)
+        .map_err(|_| AdapterError::config("since/until 必须是 RFC3339 时间"))
 }
 
 /// `{ limit: n }` 形态的上限。未配置时返回 `None`，也就是不限。
@@ -127,6 +150,15 @@ pub struct FollowRequest {
 pub struct Compiled {
     pub changeset: ChangeSet,
     pub follows: Vec<FollowRequest>,
+    /// 本批是否走到了区间边界。
+    ///
+    /// 判据：给了 `until` 且本批有被区间排除的条目（有更新的条目）。为真时说明
+    /// 这一段已经取完，可以把补齐标记为完成；为假时说明仍可能有余下内容，
+    /// 不得显示为已补齐。
+    ///
+    /// 没有 `until` 时恒为 false：没有上界就没有「走到头」这件事，
+    /// 只能靠走到空页判断，而那由取数侧决定。
+    pub range_complete: bool,
 }
 
 pub struct CompileInput<'a> {
@@ -161,6 +193,14 @@ pub fn compile(input: CompileInput<'_>) -> Result<Compiled, AdapterError> {
         (None, None) => None,
     };
     let admitted = admit(&batch.discoveries, admission, now, initial);
+    // 区间是否走到边界：给了 `until` 且本批确有被它排除（更新）的条目时成立。
+    // 没有 `until` 就没有上界，只能靠取数侧走到空页判断，这里如实返回 false。
+    let range_complete = admission.until.is_some_and(|until| {
+        batch
+            .discoveries
+            .iter()
+            .any(|item| item.item.hints.published_at.is_some_and(|at| at > until))
+    });
     let mut ops = Vec::new();
     let mut follows = Vec::new();
     let mut kept = 0u64;
@@ -291,7 +331,11 @@ pub fn compile(input: CompileInput<'_>) -> Result<Compiled, AdapterError> {
         ops,
     };
     changeset.validate()?;
-    Ok(Compiled { changeset, follows })
+    Ok(Compiled {
+        changeset,
+        follows,
+        range_complete,
+    })
 }
 
 fn record_follow(follows: &mut Vec<FollowRequest>, discovery: &crate::model::Discovery) {
@@ -383,6 +427,22 @@ fn admit(
                         continue;
                     }
                 }
+            }
+        }
+        // 区间边界：补历史给出的 since/until 决定本次取哪些条目。
+        //
+        // 缺业务时间的条目在给了边界时一律不取：无法判断它是否落在区间内，
+        // 收下来会让「这一区间已补齐」变成不可核对的结论。没有边界的日常追加
+        // 不受影响——订阅源里的条目本来就以发布时间为主序。
+        if admission.since.is_some() || admission.until.is_some() {
+            let Some(published) = item.hints.published_at else {
+                continue;
+            };
+            if admission.since.is_some_and(|since| published < since) {
+                continue;
+            }
+            if admission.until.is_some_and(|until| published > until) {
+                continue;
             }
         }
         let Some(key) = item.identity.first() else {
@@ -498,5 +558,235 @@ fn optional_duration(value: Option<&Value>) -> Result<Option<Duration>, AdapterE
             .map(Some)
             .ok_or_else(|| AdapterError::config(format!("时长无效: {text}"))),
         Some(_) => Err(AdapterError::config("时长必须是字符串")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Discovery, DiscoveryHints, Follow};
+
+    /// 构造一条带业务时间的发现项，用于验证区间过滤。
+    fn emitted(url: &str, published_at: Option<&str>) -> EmittedDiscovery {
+        EmittedDiscovery {
+            params_hash: "sha256:test".into(),
+            item: Discovery {
+                locator: Locator::Url {
+                    url: url.to_string(),
+                },
+                identity: vec![format!("url:{url}")],
+                hints: DiscoveryHints {
+                    title: Some(url.to_string()),
+                    published_at: published_at.map(|raw| Timestamp::parse(raw).unwrap()),
+                    ..DiscoveryHints::default()
+                },
+                span: None,
+                follow: Follow::No,
+                materialize: Vec::new(),
+            },
+        }
+    }
+
+    fn admitted_urls(items: &[EmittedDiscovery], admission: &Admission, now: &str) -> Vec<String> {
+        admit(items, admission, Timestamp::parse(now).unwrap(), false)
+            .into_iter()
+            .map(|item| match &item.item.locator {
+                Locator::Url { url } => url.clone(),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    /// 给了 `since` 时早于下界的条目不得进入本批。
+    ///
+    /// 这是补历史「按区间取」的可执行判据：区间条件必须真的参与准入，
+    /// 只记进操作动作会让「带了区间、跑了、按默认额度取」看起来正常。
+    #[test]
+    fn since_excludes_earlier_items() {
+        let items = vec![
+            emitted("https://example.com/a", Some("2025-01-01T00:00:00Z")),
+            emitted("https://example.com/b", Some("2026-01-01T00:00:00Z")),
+        ];
+        let admission = Admission {
+            since: Some(Timestamp::parse("2025-06-01T00:00:00Z").unwrap()),
+            ..Admission::default()
+        };
+        assert_eq!(
+            admitted_urls(&items, &admission, "2026-06-01T00:00:00Z"),
+            vec!["https://example.com/b"]
+        );
+    }
+
+    /// 给了 `until` 时晚于上界的条目不得进入本批。
+    #[test]
+    fn until_excludes_later_items() {
+        let items = vec![
+            emitted("https://example.com/a", Some("2025-01-01T00:00:00Z")),
+            emitted("https://example.com/b", Some("2026-01-01T00:00:00Z")),
+        ];
+        let admission = Admission {
+            until: Some(Timestamp::parse("2025-06-01T00:00:00Z").unwrap()),
+            ..Admission::default()
+        };
+        assert_eq!(
+            admitted_urls(&items, &admission, "2026-06-01T00:00:00Z"),
+            vec!["https://example.com/a"]
+        );
+    }
+
+    /// 边界本身取到（闭区间）：补一段「到某日为止」的历史时，
+    /// 恰好落在边界那天的条目不能被漏掉。
+    #[test]
+    fn range_bounds_are_inclusive() {
+        let items = vec![
+            emitted("https://example.com/start", Some("2025-01-01T00:00:00Z")),
+            emitted("https://example.com/end", Some("2025-12-31T00:00:00Z")),
+        ];
+        let admission = Admission {
+            since: Some(Timestamp::parse("2025-01-01T00:00:00Z").unwrap()),
+            until: Some(Timestamp::parse("2025-12-31T00:00:00Z").unwrap()),
+            ..Admission::default()
+        };
+        assert_eq!(
+            admitted_urls(&items, &admission, "2026-06-01T00:00:00Z").len(),
+            2
+        );
+    }
+
+    /// 给了边界时，缺业务时间的条目不取：无法判断它是否落在区间内，
+    /// 收下来会让「这一区间已补齐」变成不可核对的结论。
+    #[test]
+    fn items_without_business_time_are_excluded_when_range_given() {
+        let items = vec![
+            emitted("https://example.com/a", None),
+            emitted("https://example.com/b", Some("2025-08-01T00:00:00Z")),
+        ];
+        let admission = Admission {
+            since: Some(Timestamp::parse("2025-01-01T00:00:00Z").unwrap()),
+            ..Admission::default()
+        };
+        assert_eq!(
+            admitted_urls(&items, &admission, "2026-06-01T00:00:00Z"),
+            vec!["https://example.com/b"]
+        );
+    }
+
+    /// 没有区间时，缺业务时间的条目照常进入日常追加。
+    #[test]
+    fn no_range_keeps_items_without_published_at() {
+        let items = vec![
+            emitted("https://example.com/a", None),
+            emitted("https://example.com/b", Some("2025-08-01T00:00:00Z")),
+        ];
+        assert_eq!(
+            admitted_urls(&items, &Admission::default(), "2026-06-01T00:00:00Z").len(),
+            2
+        );
+    }
+
+    /// 区间从声明里读出来；空串与缺省等价，不当作边界。
+    #[test]
+    fn admission_reads_since_and_until() {
+        let admission = Admission::from_value(&serde_json::json!({
+            "since": "2025-01-01T00:00:00Z",
+            "until": "2025-12-31T00:00:00Z",
+        }))
+        .unwrap();
+        assert!(admission.since.is_some());
+        assert!(admission.until.is_some());
+
+        let blank = Admission::from_value(&serde_json::json!({
+            "since": "  ",
+            "until": "",
+        }))
+        .unwrap();
+        assert!(blank.since.is_none(), "空白不是边界");
+        assert!(blank.until.is_none());
+    }
+
+    /// 边界格式不对时按配置错误拒绝，不做「忽略这一侧」的降级：
+    /// 静默放宽会把「按区间取」变成「按默认额度取」。
+    #[test]
+    fn malformed_bounds_are_rejected() {
+        let error = Admission::from_value(&serde_json::json!({"since": "2025-01-01"}))
+            .expect_err("非 RFC3339 应拒绝");
+        assert!(error.to_string().contains("RFC3339"), "{error}");
+    }
+
+    /// limit 走准入的回填额度：本次任务给的条数上限要压过声明里的默认值。
+    #[test]
+    fn admission_limit_comes_from_initial_backfill() {
+        let admission = Admission::from_value(&serde_json::json!({
+            "initialBackfill": {"limit": 5},
+        }))
+        .unwrap();
+        assert_eq!(admission.backfill_limit, Some(5));
+    }
+
+    fn compiled_range_complete(items: &[EmittedDiscovery], admission: &Admission) -> bool {
+        let identities = MapIdentities::default();
+        compile(CompileInput {
+            producer: Producer {
+                module: "adapter/test".into(),
+                version: "1".into(),
+                config_generation: 1,
+            },
+            batch: Batch {
+                discoveries: items.to_vec(),
+                facets: Vec::new(),
+                links: Vec::new(),
+            },
+            admission,
+            now: Timestamp::parse("2026-06-01T00:00:00Z").unwrap(),
+            initial: false,
+            resource: None,
+            resource_alias: None,
+            origin: None,
+            identities: &identities,
+        })
+        .expect("编译成功")
+        .range_complete
+    }
+
+    /// 给了 `until` 且本批有更新的条目时，这一段已走到边界。
+    #[test]
+    fn range_complete_when_batch_has_items_beyond_until() {
+        let items = vec![
+            emitted("https://example.com/a", Some("2025-06-01T00:00:00Z")),
+            emitted("https://example.com/b", Some("2026-01-01T00:00:00Z")),
+        ];
+        let admission = Admission {
+            until: Some(Timestamp::parse("2025-12-31T00:00:00Z").unwrap()),
+            ..Admission::default()
+        };
+        assert!(compiled_range_complete(&items, &admission));
+    }
+
+    /// 全批都在区间内时不算走完：可能还有更新的条目没取到。
+    #[test]
+    fn range_incomplete_when_every_item_is_inside() {
+        let items = vec![emitted(
+            "https://example.com/a",
+            Some("2025-06-01T00:00:00Z"),
+        )];
+        let admission = Admission {
+            until: Some(Timestamp::parse("2025-12-31T00:00:00Z").unwrap()),
+            ..Admission::default()
+        };
+        assert!(!compiled_range_complete(&items, &admission));
+    }
+
+    /// 没有 `until` 就没有「走到头」可言：恒为 false，不冒充已补齐。
+    #[test]
+    fn range_complete_is_false_without_until() {
+        let items = vec![emitted(
+            "https://example.com/a",
+            Some("2025-06-01T00:00:00Z"),
+        )];
+        let admission = Admission {
+            since: Some(Timestamp::parse("2025-01-01T00:00:00Z").unwrap()),
+            ..Admission::default()
+        };
+        assert!(!compiled_range_complete(&items, &admission));
     }
 }

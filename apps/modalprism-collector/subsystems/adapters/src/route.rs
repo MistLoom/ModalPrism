@@ -416,7 +416,11 @@ mod tests {
         ]))
         .expect("content-processor 组件应可解析");
         // content-processor 不进适配器调度，只留待执行层处理器通过。
-        assert!(rules[0].run.contains(&"content-processor/text-filter".to_string()));
+        assert!(
+            rules[0]
+                .run
+                .contains(&"content-processor/text-filter".to_string())
+        );
     }
 
     #[test]

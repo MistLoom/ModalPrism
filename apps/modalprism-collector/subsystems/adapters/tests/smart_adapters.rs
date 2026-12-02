@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use adapters::{
-    AdapterError, AdapterInput, ContentAdapter, Detection, DraftBody, Prism, ReadonlyView, RenderMode,
-    SearchAdapter, SmartContent, SmartDiscover, SourceView,
+    AdapterError, AdapterInput, ContentAdapter, Detection, DraftBody, Prism, ReadonlyView,
+    RenderMode, SearchAdapter, SmartContent, SmartDiscover, SourceView,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -91,7 +91,10 @@ async fn discover_infers_items_from_json_container() {
         .expect("发现");
     assert_eq!(output.items.len(), 3, "{:?}", output.items);
     assert!(output.items[0].hints.title.as_deref() == Some("A"));
-    assert!(output.items[0].hints.published_at.is_some(), "发布时间应被解析");
+    assert!(
+        output.items[0].hints.published_at.is_some(),
+        "发布时间应被解析"
+    );
     assert!(output.feedback.is_none(), "结构清晰的文档不应降级");
 }
 
@@ -131,7 +134,10 @@ async fn content_splits_every_region_into_its_own_facet() {
         traits: vec!["prism".into(), "struct.json".into(), "text.md".into()],
     };
     let output = adapter
-        .adapt(&input("{\"a\":1}\n# one\n# two\n", "text/plain", Some(detection)), &Value::Null)
+        .adapt(
+            &input("{\"a\":1}\n# one\n# two\n", "text/plain", Some(detection)),
+            &Value::Null,
+        )
         .await
         .expect("拆分");
     let variants: Vec<String> = output

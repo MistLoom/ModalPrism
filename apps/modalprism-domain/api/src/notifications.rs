@@ -58,7 +58,10 @@ pub const EVENTS: &[(&str, &str)] = &[
 pub fn routes() -> Router<Shared> {
     Router::new()
         .route("/notifications/center", get(list_center).post(mark_read))
-        .route("/notifications/center/settings", get(get_settings).patch(update_settings))
+        .route(
+            "/notifications/center/settings",
+            get(get_settings).patch(update_settings),
+        )
         .route("/notifications/center/catalog", get(center_catalog))
         .route("/notifications/push/platforms", get(list_platforms))
         .route(
@@ -191,7 +194,10 @@ async fn update_settings(
         next["desktop"] = desktop.clone();
     }
     if let Some(categories) = util::optional_object(map, "categories")? {
-        let mut merged = current["categories"].as_object().cloned().unwrap_or_default();
+        let mut merged = current["categories"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
         for (key, value) in categories {
             if !CATEGORIES.iter().any(|(id, _)| *id == key) {
                 return Err(ApiError::validation(
@@ -341,14 +347,15 @@ pub async fn emit(
             "read": false,
             "createdAt": now(),
         });
-        let _ = state
-            .store
-            .insert_document(ENTRY_KIND, &id, &entry)
-            .await;
+        let _ = state.store.insert_document(ENTRY_KIND, &id, &entry).await;
         let _ = state.store.trim_documents(ENTRY_KIND, 500).await;
     }
     // 推送：仅发给显式订阅了该事件的渠道。
-    let channels = state.store.list_documents(PUSH_KIND).await.unwrap_or_default();
+    let channels = state
+        .store
+        .list_documents(PUSH_KIND)
+        .await
+        .unwrap_or_default();
     for doc in channels {
         if !doc.body["enabled"].as_bool().unwrap_or(false) {
             continue;
@@ -536,7 +543,10 @@ async fn update_channel(
         .get_document(PUSH_KIND, &channel_id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("通知渠道 {channel_id}")))?;
-    util::if_match(&headers, &format!("{PUSH_KIND}-{channel_id}-v{}", doc.version))?;
+    util::if_match(
+        &headers,
+        &format!("{PUSH_KIND}-{channel_id}-v{}", doc.version),
+    )?;
     let merged = json!({
         "name": map.get("name").cloned().unwrap_or_else(|| doc.body["name"].clone()),
         "platform": map.get("platform").cloned().unwrap_or_else(|| doc.body["platform"].clone()),
@@ -554,11 +564,7 @@ async fn update_channel(
         .store
         .update_document(PUSH_KIND, &channel_id, &next, Some(doc.version))
         .await?;
-    Ok(util::ok(&channel_view(
-        next,
-        &channel_id,
-        doc.version + 1,
-    )))
+    Ok(util::ok(&channel_view(next, &channel_id, doc.version + 1)))
 }
 
 async fn delete_channel(
@@ -566,9 +572,7 @@ async fn delete_channel(
     Path(channel_id): Path<String>,
 ) -> Result<Response, ApiError> {
     state.store.delete_document(PUSH_KIND, &channel_id).await?;
-    Ok(util::ok(
-        &json!({"id": channel_id, "deleted": true}),
-    ))
+    Ok(util::ok(&json!({"id": channel_id, "deleted": true})))
 }
 
 async fn list_records(
@@ -634,8 +638,14 @@ async fn test_push(
                 .await?
                 .ok_or_else(|| ApiError::not_found(format!("通知渠道 {id}")))?;
             (
-                doc.body["platform"].as_str().unwrap_or("webhook").to_string(),
-                doc.body["settings"].as_object().cloned().unwrap_or_default(),
+                doc.body["platform"]
+                    .as_str()
+                    .unwrap_or("webhook")
+                    .to_string(),
+                doc.body["settings"]
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
                 doc.body["name"].as_str().unwrap_or(id).to_string(),
             )
         }
@@ -684,8 +694,8 @@ fn push_url(platform: &str, settings: &Map<String, Value>) -> Result<String, Str
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .ok_or_else(|| "Telegram 需要 Bot Token 环境变量名".to_string())?;
-            let token = std::env::var(name)
-                .map_err(|_| format!("环境变量 {name} 未设置或不可读"))?;
+            let token =
+                std::env::var(name).map_err(|_| format!("环境变量 {name} 未设置或不可读"))?;
             Ok(format!("https://api.telegram.org/bot{token}/sendMessage"))
         }
         _ => {

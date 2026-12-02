@@ -35,7 +35,15 @@ pub fn plans_of(snapshot: &Snapshot, data_dir: &std::path::Path) -> Vec<SourcePl
             if source_module.get("kind").and_then(Value::as_str) != Some("source") {
                 continue;
             }
-            if let Some(plan) = join_plan(snapshot, plan_id, plan_module, strategy, target, source_module, data_dir) {
+            if let Some(plan) = join_plan(
+                snapshot,
+                plan_id,
+                plan_module,
+                strategy,
+                target,
+                source_module,
+                data_dir,
+            ) {
                 plans.push(plan);
             }
         }
@@ -108,10 +116,7 @@ fn slug_of(id: &str) -> &str {
 /// 解析计划引用的策略：策略是节律/额度/停止策略等行为字段的唯一定义点，
 /// 计划只引用策略并携带状态（enabled/paused）。无引用视为声明不完整，
 /// 由 config 校验拦截；运行时对缺失引用的计划跳过调度。
-fn resolve_strategy<'a>(
-    snapshot: &'a Snapshot,
-    plan_module: &'a Value,
-) -> Option<&'a Value> {
+fn resolve_strategy<'a>(snapshot: &'a Snapshot, plan_module: &'a Value) -> Option<&'a Value> {
     let reference = plan_module.get("strategy")?.as_str()?;
     let strategy_id = if reference.contains('/') {
         reference.to_string()
@@ -168,7 +173,10 @@ fn join_plan(
             .get("id")
             .and_then(Value::as_str)
             .unwrap_or("strategy/unknown");
-        format!("{id}@{}", &content_hash(&serde_json::to_vec(strategy).unwrap_or_default())[..8])
+        format!(
+            "{id}@{}",
+            &content_hash(&serde_json::to_vec(strategy).unwrap_or_default())[..8]
+        )
     };
     build_plan(
         snapshot,
@@ -789,15 +797,16 @@ mod tests {
         write_fixture(dir.path());
         let before =
             config::validate(dir.path(), &config::LoadOptions::default()).expect("before 校验");
-        let before_map: std::collections::BTreeMap<String, String> = plans_of(&before, std::path::Path::new("."))
-            .iter()
-            .map(|plan| {
-                (
-                    format!("{:?}/{}", plan.plan_id, plan.source_id),
-                    plan_fingerprint(plan),
-                )
-            })
-            .collect();
+        let before_map: std::collections::BTreeMap<String, String> =
+            plans_of(&before, std::path::Path::new("."))
+                .iter()
+                .map(|plan| {
+                    (
+                        format!("{:?}/{}", plan.plan_id, plan.source_id),
+                        plan_fingerprint(plan),
+                    )
+                })
+                .collect();
         assert_eq!(
             before_map.len(),
             1,
@@ -816,15 +825,16 @@ mod tests {
         );
         let after =
             config::validate(migrated.path(), &config::LoadOptions::default()).expect("after 校验");
-        let after_map: std::collections::BTreeMap<String, String> = plans_of(&after, std::path::Path::new("."))
-            .iter()
-            .map(|plan| {
-                (
-                    format!("{:?}/{}", plan.plan_id, plan.source_id),
-                    plan_fingerprint(plan),
-                )
-            })
-            .collect();
+        let after_map: std::collections::BTreeMap<String, String> =
+            plans_of(&after, std::path::Path::new("."))
+                .iter()
+                .map(|plan| {
+                    (
+                        format!("{:?}/{}", plan.plan_id, plan.source_id),
+                        plan_fingerprint(plan),
+                    )
+                })
+                .collect();
         assert_eq!(
             before_map, after_map,
             "schedule→plan 迁移必须保持计划视图与 config_hash 逐字等价"
@@ -905,7 +915,8 @@ mod tests {
             plans_of(&snapshot, std::path::Path::new(".")).is_empty(),
             "无计划覆盖时调度视图应为空，不得隐式启用采集"
         );
-        let plan = manual_plan(&snapshot, "source/loose", std::path::Path::new(".")).expect("手动采集应可合成计划");
+        let plan = manual_plan(&snapshot, "source/loose", std::path::Path::new("."))
+            .expect("手动采集应可合成计划");
         assert_eq!(plan.source_id.as_str(), "source/loose");
         assert!(plan.plan_id.is_none(), "兜底计划不落盘，不带计划标识");
         assert!(plan.one_shot, "手动采集是一次性任务");
@@ -949,7 +960,10 @@ mod tests {
             modules,
             origins: std::collections::BTreeMap::new(),
         };
-        assert!(manual_plan(&snapshot, "source/inbox", std::path::Path::new(".")).is_none(), "推送信源无取数入口");
+        assert!(
+            manual_plan(&snapshot, "source/inbox", std::path::Path::new(".")).is_none(),
+            "推送信源无取数入口"
+        );
         assert!(
             manual_plan(&snapshot, "source/custom", std::path::Path::new(".")).is_none(),
             "非内置访问器不由采集侧直调"
@@ -1081,7 +1095,9 @@ mod pipeline_flow_tests {
             .find(|plan| plan.plan_id.as_deref() == Some("plan/override"))
             .expect("计划应生成 SourcePlan");
         assert_eq!(
-            plan.pipeline.as_ref().and_then(|value| value[0]["run"][0].as_str()),
+            plan.pipeline
+                .as_ref()
+                .and_then(|value| value[0]["run"][0].as_str()),
             Some("adapter/smart-content"),
             "计划级 pipeline 覆盖信源声明"
         );
@@ -1094,14 +1110,17 @@ mod pipeline_flow_tests {
         )
         .expect("任务应可生成");
         assert_eq!(
-            task.pipeline.as_ref().and_then(|value| value[0]["run"][0].as_str()),
+            task.pipeline
+                .as_ref()
+                .and_then(|value| value[0]["run"][0].as_str()),
             Some("adapter/smart-content"),
             "计划级 pipeline 进入任务"
         );
         assert!(task.vectorize);
 
         // 未声明计划的 manual_plan：pipeline 缺省（沿用信源默认路径）、vectorize false。
-        let manual = manual_plan(&snapshot, "source/demo", std::path::Path::new(".")).expect("手动计划应存在");
+        let manual = manual_plan(&snapshot, "source/demo", std::path::Path::new("."))
+            .expect("手动计划应存在");
         assert!(manual.pipeline.is_none());
         assert!(!manual.vectorize);
     }

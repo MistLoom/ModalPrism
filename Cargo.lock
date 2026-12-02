@@ -1090,6 +1090,7 @@ dependencies = [
  "bytes",
  "config",
  "egress",
+ "fs4",
  "paid",
  "planner",
  "reqwest 0.12.28",
@@ -4212,6 +4213,7 @@ name = "domain-api"
 version = "0.1.0"
 dependencies = [
  "assembly",
+ "async-trait",
  "axum 0.8.9",
  "config",
  "dictionary",
@@ -4235,6 +4237,7 @@ dependencies = [
  "tracing",
  "ulid",
  "url",
+ "wire",
  "workflow",
 ]
 
@@ -6661,6 +6664,7 @@ dependencies = [
  "type_article",
  "type_hotlist",
  "types",
+ "wire",
 ]
 
 [[package]]
@@ -6695,6 +6699,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "sqlx",
  "strata-client",
  "strata-model",
  "strata_queue",
@@ -6709,6 +6714,7 @@ dependencies = [
  "tracing-subscriber",
  "type_article",
  "types",
+ "wire",
 ]
 
 [[package]]
@@ -12870,6 +12876,7 @@ dependencies = [
  "serde_json",
  "surface",
  "tokio",
+ "wire",
 ]
 
 [[package]]
@@ -13983,6 +13990,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23b97319f7b8343df12cc98938e5c3eb436064524c8d2b4e30a1d3a36eecdf81"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "wire"
+version = "0.1.0"
+dependencies = [
+ "reqwest 0.12.28",
+ "ulid",
 ]
 
 [[package]]

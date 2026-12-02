@@ -169,6 +169,13 @@ pub async fn trigger(
                 batch_key: None,
                 pipeline: None,
                 vectorize: false,
+                single_locator: false,
+                // 派生任务不推进信源的采集位置：它读的是已保存内容。
+                track: strata_model::Track::Forward,
+                // 派生任务没有区间条件：范围由派生请求自己给定。
+                since: None,
+                until: None,
+                limit: None,
                 generation: spec.producer.config_generation,
             });
         }

@@ -117,6 +117,119 @@ async fn empty_dir_creates_storage_and_keeps_snapshot() {
     );
 }
 
+/// 阶段 04（04-02 / 04-03）：原文只追加，旧快照不被改写，且可重放。
+///
+/// 同一位置再次获取到不同内容时，旧的 raw 快照必须原样保留、新内容作为新版本
+/// 追加；读取取最新版本，历史仍可取回——这正是「不必重新采集即可重新识别」的
+/// 基础。同内容重复写入由内容哈希去重，不堆版本，也不改写旧快照。
+#[tokio::test]
+async fn raw_snapshots_are_appended_never_overwritten() {
+    let data = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    config_dir(config.path());
+    let services = Services::open(data.path(), config.path(), binds())
+        .await
+        .unwrap();
+    let strata = services.strata();
+
+    let identity = "url:https://example.com/post-1";
+    let write = |text: &'static str| {
+        let strata = strata.clone();
+        async move {
+            strata
+                .apply(
+                    ChangeSet {
+                        producer: producer(),
+                        idempotency_key: None,
+                        ack: None,
+                        ops: vec![
+                            Op::Ensure {
+                                identity: identity.into(),
+                                ns: None,
+                                labels: Default::default(),
+                                r#as: "p".into(),
+                            },
+                            Op::PutFacet {
+                                target: Target::Alias("p".into()),
+                                kind: FacetKind::Raw,
+                                variant: None,
+                                body: Body::Text { text: text.into() },
+                                media_type: Some("text/plain".into()),
+                                lineage: LineageInput {
+                                    inputs: Vec::new(),
+                                    params_hash: "raw".into(),
+                                },
+                            },
+                        ],
+                    },
+                    ApplyOpts::default(),
+                )
+                .await
+                .unwrap();
+            strata.flush().await.unwrap();
+        }
+    };
+
+    write("第一份原文").await;
+    let rid = strata.resolve(identity).await.unwrap().unwrap();
+    let facet = strata_model::FacetRef::new(
+        rid.clone(),
+        FacetKind::Raw,
+        None,
+        strata_model::VersionSel::Latest,
+    )
+    .unwrap();
+    let first_version = strata
+        .get(&facet, false)
+        .await
+        .unwrap()
+        .expect("第一次写入后应可取到原文");
+
+    // 同一位置再次获取到不同内容：必须追加新版本，而不是改写第一份。
+    write("第二份原文").await;
+    let versions = strata.history(&facet).await.unwrap();
+    assert_eq!(
+        versions.len(),
+        2,
+        "不同内容应作为新快照追加，旧快照保留: {versions:?}"
+    );
+    let latest = strata
+        .get(&facet, false)
+        .await
+        .unwrap()
+        .expect("应能读到最新原文");
+    assert_ne!(
+        latest.version, first_version.version,
+        "最新版本不应是第一份快照"
+    );
+
+    // 按旧版本读回：旧快照内容原样仍在（可重放的基础）。
+    let pinned = strata_model::FacetRef::new(
+        rid.clone(),
+        FacetKind::Raw,
+        None,
+        strata_model::VersionSel::Exact(first_version.version),
+    )
+    .unwrap();
+    let replay = strata
+        .get(&pinned, false)
+        .await
+        .unwrap()
+        .expect("旧快照必须可读回");
+    assert_eq!(
+        replay.text.as_deref(),
+        Some("第一份原文"),
+        "旧快照内容不得被改写"
+    );
+
+    // 同内容重复写入：按内容哈希去重，不堆版本，也不改写已保存快照。
+    write("第二份原文").await;
+    let again = strata.history(&facet).await.unwrap();
+    assert_eq!(again.len(), 2, "同内容重复写入不应新增版本: {again:?}");
+
+    services.shutdown().await.unwrap();
+}
+
 /// 配置目录坏掉时用出厂快照自愈启动，原配置整份留在 backup 下：
 /// 一份坏文件不该把「系统起不来」变成唯一结果。
 #[tokio::test]
@@ -153,7 +266,10 @@ async fn retired_config_dirs_are_moved_out_of_live_and_factory() {
         .await
         .expect("已下线目录不应阻断启动");
 
-    assert!(!config.path().join("workflows").exists(), "live 配置应已退役");
+    assert!(
+        !config.path().join("workflows").exists(),
+        "live 配置应已退役"
+    );
     assert!(!factory.join("workflows").exists(), "出厂基线应已退役");
     // 原文件进备份，逐个可找回。
     let backup = data.path().join("backup");
@@ -220,17 +336,66 @@ async fn postgres_without_url_and_foreign_address_do_not_create_data() {
     assert_eq!(error.to_string(), "存储位置未规定");
     assert!(!nested.join("gateway.db").exists());
 
+    // 代理与推送端口仍要求环回。
     config_dir(config.path());
     let bad = Binds {
-        http: "0.0.0.0:9".parse::<SocketAddr>().unwrap(),
-        proxy: "127.0.0.1:0".parse().unwrap(),
+        http: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+        proxy: "0.0.0.0:9".parse().unwrap(),
         push: "127.0.0.1:0".parse().unwrap(),
     };
     let Err(error) = Services::open(&nested, config.path(), bad).await else {
-        panic!("非环回地址应当拒绝启动");
+        panic!("非环回代理监听应当拒绝启动");
     };
     assert_eq!(error.to_string(), "监听地址不是环回地址");
     assert!(!nested.exists());
+
+    // 阶段 01（01-17）：非环回 HTTP 监听允许启动（跨机部署，写接口由服务令牌保护）。
+    config_dir(config.path());
+    let open = Services::open(
+        &nested,
+        config.path(),
+        Binds {
+            http: "0.0.0.0:9".parse::<SocketAddr>().unwrap(),
+            proxy: "127.0.0.1:0".parse().unwrap(),
+            push: "127.0.0.1:0".parse().unwrap(),
+        },
+    )
+    .await;
+    assert!(open.is_ok(), "非环回 HTTP 监听应当允许启动");
+    if let Ok(services) = open {
+        services.shutdown().await.unwrap();
+    }
+}
+
+/// 阶段 01（01-15）：同一份数据只允许由一个采集服务进程写入。
+///
+/// 两个进程各写一份会各自推进采集位置、各自 flush，事后无法分辨哪一套是对的；
+/// 因此第二个写入者在打开存储前就必须被拒绝，而不是起来后各写各的。
+#[tokio::test]
+async fn second_writer_on_the_same_data_is_refused() {
+    let data = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    config_dir(config.path());
+    let first = Services::open(data.path(), config.path(), binds())
+        .await
+        .expect("首个写入者应能启动");
+
+    let error = Services::open(data.path(), config.path(), binds())
+        .await
+        .err()
+        .expect("同一份数据上的第二个写入者必须被拒绝");
+    assert!(
+        error.to_string().contains("已有采集服务进程"),
+        "拒绝原因应说明已有进程在写: {error}"
+    );
+
+    // 前一个进程退出后，同一份数据可以重新被写入：锁随进程退出释放。
+    first.shutdown().await.unwrap();
+    drop(first);
+    let again = Services::open(data.path(), config.path(), binds())
+        .await
+        .expect("前一个写入者退出后应能再次启动");
+    again.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -259,6 +424,11 @@ async fn shutdown_releases_leases() {
         batch_key: None,
         pipeline: None,
         vectorize: false,
+        single_locator: false,
+        track: strata_model::Track::Forward,
+        since: None,
+        until: None,
+        limit: None,
         generation: 1,
     };
     services
@@ -387,6 +557,11 @@ async fn standard_preset_redacts_headers_before_they_reach_staging() {
         batch_key: None,
         pipeline: None,
         vectorize: false,
+        single_locator: false,
+        track: strata_model::Track::Forward,
+        since: None,
+        until: None,
+        limit: None,
         generation: 4,
     };
     services
@@ -753,7 +928,13 @@ async fn tool_once_previews_facets_without_a_preexisting_resource() {
 async fn tool_once_with_vectorize_enqueues_embedding_derivation_scoped_to_source() {
     use strata_client::TaskFilter;
 
-    async fn once_store(vectorize: bool) -> (tempfile::TempDir, std::sync::Arc<assembly::Services>, serde_json::Value) {
+    async fn once_store(
+        vectorize: bool,
+    ) -> (
+        tempfile::TempDir,
+        std::sync::Arc<assembly::Services>,
+        serde_json::Value,
+    ) {
         let data = tempfile::tempdir().unwrap();
         let config = tempfile::tempdir().unwrap();
         config_dir(config.path());
@@ -761,7 +942,9 @@ async fn tool_once_with_vectorize_enqueues_embedding_derivation_scoped_to_source
             .await
             .unwrap();
         let request = assembly::tools::OnceRequest {
-            input: b"<html><body><article><h1>Hi</h1><p>hello vectorize</p></article></body></html>".to_vec(),
+            input:
+                b"<html><body><article><h1>Hi</h1><p>hello vectorize</p></article></body></html>"
+                    .to_vec(),
             media_type: "text/html".into(),
             locator: Locator::Url {
                 url: "https://example.com/blog/vectorize-post".into(),
@@ -793,7 +976,10 @@ async fn tool_once_with_vectorize_enqueues_embedding_derivation_scoped_to_source
     assert!(
         !derivation.is_empty(),
         "vectorize=true 必须入队嵌入派生任务: {:?}",
-        page.rows.iter().map(|t| t.accessor.as_str()).collect::<Vec<_>>()
+        page.rows
+            .iter()
+            .map(|t| t.accessor.as_str())
+            .collect::<Vec<_>>()
     );
 
     // 关闭 vectorize：不得入队任何派生任务，索引不写。
@@ -804,7 +990,10 @@ async fn tool_once_with_vectorize_enqueues_embedding_derivation_scoped_to_source
         .await
         .unwrap();
     assert!(
-        page_off.rows.iter().all(|task| task.accessor != "vectorize"),
+        page_off
+            .rows
+            .iter()
+            .all(|task| task.accessor != "vectorize"),
         "vectorize=false 不得入队嵌入派生任务"
     );
 }

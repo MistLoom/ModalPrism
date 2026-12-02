@@ -22,12 +22,7 @@ pub const BINDING_KIND: &str = "project_binding";
 pub const DEFAULT_PROJECT_ID: &str = "proj_default";
 
 /// 可归属到项目的资源类型。
-pub const BINDABLE_KINDS: &[&str] = &[
-    "source",
-    "task",
-    "content",
-    "delivery_rule",
-];
+pub const BINDABLE_KINDS: &[&str] = &["source", "task", "content", "delivery_rule"];
 
 pub fn routes() -> Router<Shared> {
     Router::new()

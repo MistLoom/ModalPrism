@@ -142,10 +142,7 @@ fn mcp_tools_match_agent_whitelist() {
         }
     }
     assert!(!expected.is_empty(), "只读进程没有声明任何工具");
-    assert_eq!(
-        documented, expected,
-        "MCP 工具清单与只读进程的白名单不一致"
-    );
+    assert_eq!(documented, expected, "MCP 工具清单与只读进程的白名单不一致");
 }
 
 #[test]
@@ -153,13 +150,43 @@ fn every_group_is_declared_and_used() {
     let groups = domain_api::external::group_ids();
     let mut used = BTreeSet::new();
     for (group, _, _) in domain_api::external::documented() {
-        assert!(
-            groups.contains(&group),
-            "接口登记了未声明的分组：{group}"
-        );
+        assert!(groups.contains(&group), "接口登记了未声明的分组：{group}");
         used.insert(group);
     }
     for group in &groups {
         assert!(used.contains(group), "分组 {group} 下没有任何接口");
     }
+}
+
+/// 只读 POST 清单必须对应真实注册的 POST 路由：改名或下线而清单没跟着改，
+/// 该接口就会悄悄被要求写请求双头并进入重放缓存。
+#[test]
+fn query_posts_are_real_routes() {
+    let routes = registered_routes();
+    for path in domain_api::QUERY_POST_PATHS {
+        assert!(
+            routes.contains(&("POST".to_string(), (*path).to_string())),
+            "只读 POST 清单里的 {path} 没有对应的 POST 路由"
+        );
+        assert!(
+            !domain_api::route_writes("POST", path),
+            "只读 POST 清单里的 {path} 被判成了写入"
+        );
+    }
+}
+
+/// 读写判定的兜底方向：除只读清单与只读方法外一律按写入处理。
+///
+/// 方向不对会静默失效——把写路由误判成只读就跳过幂等保护，而调用方看不出
+/// 任何异常。这里锁住默认方向，避免以后图省事改成「未知按只读」。
+#[test]
+fn unknown_writes_are_treated_as_writes() {
+    assert!(domain_api::route_writes("POST", "/collection/runs"));
+    assert!(domain_api::route_writes("PATCH", "/catalog/sources/x"));
+    assert!(domain_api::route_writes("DELETE", "/content/items/x"));
+    // 只读方法不受路径影响。
+    assert!(!domain_api::route_writes("GET", "/anything"));
+    assert!(!domain_api::route_writes("HEAD", "/anything"));
+    // 只读清单按路径判定，方法不限（带尾斜杠也认）。
+    assert!(!domain_api::route_writes("POST", "/search/"));
 }

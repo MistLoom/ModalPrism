@@ -287,6 +287,26 @@ impl<Q: Queue, P: Persist> Planner<Q, P> {
         Ok(cumulative_yield(&db.yields, source))
     }
 
+    /// 全部信源的累计产出，一次读取。
+    ///
+    /// 与逐个 `cumulative_yield` 的区别同游标：逐键查每次加载一份完整计划状态，
+    /// 调用方按信源数量付代价；这里一次读完，供计划详情这类批量场景使用。
+    pub async fn cumulative_yields(&self) -> Result<BTreeMap<String, u64>, PlannerError> {
+        let _guard = self.lock.lock().await;
+        let db = load_db(&self.persist).await?;
+        Ok(db
+            .yields
+            .iter()
+            .map(|(source, days)| {
+                let total = days.values().sum();
+                (
+                    source.strip_prefix("source/").unwrap_or(source).to_string(),
+                    total,
+                )
+            })
+            .collect())
+    }
+
     pub async fn make_due(&self, source: &str, now: Timestamp) -> Result<(), PlannerError> {
         if source.is_empty() {
             return Err(PlannerError::new("信源为空"));
@@ -519,10 +539,17 @@ pub fn make_task(
         lease_until: now,
         attempt: 0,
         batch_key: plan.batch_key.clone(),
-        pipeline: plan.pipeline.clone().filter(|value| {
-            value.as_array().is_some_and(|items| !items.is_empty())
-        }),
+        pipeline: plan
+            .pipeline
+            .clone()
+            .filter(|value| value.as_array().is_some_and(|items| !items.is_empty())),
         vectorize: plan.vectorize,
+        single_locator: false,
+        // 定时扫描与人工新建都走日常追加；补历史由下达侧显式改轨道。
+        track: strata_model::Track::Forward,
+        since: None,
+        until: None,
+        limit: None,
         generation: plan.generation,
     })
 }

@@ -209,9 +209,18 @@ impl Queue for StrataQueue {
     }
 
     async fn accepted_cursor(&self, source: &str) -> Result<Option<Value>, PlannerError> {
+        self.accepted_cursor_on(source, strata_model::Track::Forward)
+            .await
+    }
+
+    async fn accepted_cursor_on(
+        &self,
+        source: &str,
+        track: strata_model::Track,
+    ) -> Result<Option<Value>, PlannerError> {
         Ok(self
             .0
-            .accepted_state("cursor", source)
+            .accepted_state(track.cursor_scope(), source)
             .await
             .map_err(plan_err)?
             .map(|state| state.value))
@@ -266,7 +275,10 @@ impl Handler for Write {
                 },
                 Op::PutFacet {
                     target: Target::Alias("a".into()),
-                    kind: FacetKind::Text,
+                    // 阶段 04：采集位置只在原文（raw facet）成功写入后推进。
+                    // 本用例验证的是控制面保存租约、游标与回执，游标要推进就必须
+                    // 同时写入原文，否则按规则不得推进。
+                    kind: FacetKind::Raw,
                     variant: None,
                     body: Body::Text {
                         text: "phase-5".into(),
@@ -297,6 +309,7 @@ impl Handler for Write {
             adapters: Vec::new(),
             follows: Vec::new(),
             ops_committed: false,
+            range_complete: false,
         })
     }
 }

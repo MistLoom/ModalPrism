@@ -4,7 +4,7 @@ import { useUi, Field, Loading, Modal, Problem } from "./ui";
 import { PlatformIcon } from "./platforms";
 import { createDeliveryJob, listContent, listDeliveryTargets } from "../lib/api";
 import { relative } from "../lib/format";
-import type { ContentItem, DeliveryTarget, DeliveryTargetGroup } from "../lib/types";
+import type { SubjectInstance, DeliveryTarget, DeliveryTargetGroup } from "../lib/types";
 
 /**
  * 手动投递：选目标 → 提交。
@@ -17,13 +17,13 @@ export function ManualDeliveryModal({
   onClose,
   onDone,
 }: {
-  preset?: { items: ContentItem[] };
+  preset?: { items: SubjectInstance[] };
   onClose: () => void;
   onDone?: () => void;
 }) {
   const { notify, run } = useUi();
   const [query, setQuery] = useState("");
-  const [items, setItems] = useState<ContentItem[] | null>(null);
+  const [items, setItems] = useState<SubjectInstance[] | null>(null);
   const [selected, setSelected] = useState<string[]>(preset?.items.map((item) => item.id) ?? []);
   const [targets, setTargets] = useState<DeliveryTarget[]>([]);
   const [groups, setGroups] = useState<DeliveryTargetGroup[]>([]);

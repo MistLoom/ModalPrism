@@ -72,12 +72,18 @@ pub fn provider() -> Arc<dyn AbilityProvider> {
 }
 
 /// 转发到领域 API。项目上下文经请求头透传：环境变量缺省时由领域 API 回落默认项目。
+///
+/// 写请求的双头与服务令牌按 `wire` 的统一规则补齐：工具面是写请求的一个入口，
+/// 不能因为「同一进程内部调用」就少带协议要求的头。
 pub(crate) async fn forward(verb: &str, args: Value) -> ability_support::Result<Value> {
     let client = reqwest::Client::new();
-    let mut request = client.post(format!("{}/api/v1/tools/{verb}", base()));
-    if let Ok(project) = std::env::var("MODALPRISM_PROJECT") {
-        request = request.header("x-project-id", project);
-    }
+    let project = std::env::var("MODALPRISM_PROJECT").ok();
+    let request = wire::stamp_write(
+        client.post(format!("{}/api/v1/tools/{verb}", base())),
+        &wire::new_idempotency_key("tool"),
+        &wire::new_request_id("req_tool"),
+        project.as_deref(),
+    );
     let response = request
         .json(&args)
         .send()

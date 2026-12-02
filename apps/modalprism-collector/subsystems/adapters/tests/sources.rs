@@ -363,10 +363,7 @@ async fn json_list_reads_sparql_bindings() {
     .unwrap();
     assert_eq!(titles(&output.changeset.ops), ["AI winter 1974–1980"]);
     let keys = discovery_keys(&output.changeset.ops);
-    assert!(
-        keys.iter().any(|key| key == "ext:id:Q1"),
-        "{keys:?}"
-    );
+    assert!(keys.iter().any(|key| key == "ext:id:Q1"), "{keys:?}");
 }
 
 #[tokio::test]
@@ -599,9 +596,11 @@ async fn json_list_rejects_reserved_or_malformed_extra() {
         }}
     }]);
     // title 已有固定槽位，再经 extra 重复会让下游无从取值。
-    assert!(run(&registry, bare("[]", "application/json", reserved))
-        .await
-        .is_err());
+    assert!(
+        run(&registry, bare("[]", "application/json", reserved))
+            .await
+            .is_err()
+    );
     let blank = json!([{
         "run": ["adapter/json-list"],
         "spec": {"adapter/json-list": {
@@ -611,9 +610,11 @@ async fn json_list_rejects_reserved_or_malformed_extra() {
             "extra": {"note": "  "}
         }}
     }]);
-    assert!(run(&registry, bare("[]", "application/json", blank))
-        .await
-        .is_err());
+    assert!(
+        run(&registry, bare("[]", "application/json", blank))
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]

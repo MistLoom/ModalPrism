@@ -86,11 +86,32 @@ node scripts/prism.mjs logs --correlation run_... --limit 50
 
 `requestId`、`operationId`、`taskId`、`runId`、`deliveryId` 可以互相追踪。
 
+### 追踪一次加工与送达
+
+对已保存原文重新识别（`POST /content/process`）后，凭下达时传入的 `callerTaskId` 可以查到这条数据的全程状态：
+
+```sh
+# 1. 下达加工（写请求带两个校验头），记下响应里的 operationId 与 Location
+#    POST /api/v1/content/process
+#    {"callerTaskId": "task-xxx", "sourceId": "...", "ingestUrl": "...",
+#     "types": [{"type": "article", "schemaVersion": "1", "fields": [...]}]}
+
+# 2. 用 Location 轮询执行状态：queued/running 为进行中，succeeded/failed 为结束
+curl http://127.0.0.1:17880/api/v1/operations/op_...
+
+# 3. 结束后看三段结论：
+#    resultSummary.summary     —— 加工了几条、几条可送达（deliverable）
+#    resultSummary.applied     —— 几条已作为新版本落库（旧快照保留）
+#    resultSummary.delivery    —— 送达状态：accepted / failed / skipped
+```
+
+判读规则：`deliverable` 为 0 说明结果项没通过使用方的数据要求（缺哪个字段在待审原因里）；`applied` 为 0 说明没有可落库的结果；`delivery.status` 为 `skipped` 说明没配接收口，`failed` 则在 `failed[].reason` 里给原因。加工与送达都不会推进或回退采集位置，重新下达同一 `callerTaskId` 是安全的。
+
 ## 直接调 HTTP
 
 脚本未覆盖的请求走公共 HTTP，前缀 `/api/v1`：`GET /system/status`、`GET /catalog/sources`、`GET /content/items`（含 `/{id}` 与 `/{id}/body`）、`GET /delivery/targets`、`POST /delivery/jobs`、`GET /delivery/records`、`GET|POST /delivery/rules`、`GET /delivery/channels`、`GET /operations/{id}`、`GET /observability/logs`。全部方法与参数见控制台「外部调用」页。
 
-契约约定：写请求需要 `Idempotency-Key`；资源读取带 `ETag`；列表统一返回 `{"items":[],"nextCursor":null}`；错误统一返回 `{"error":{"code","message","fieldErrors","requestId","retryable"}}`；异步动作返回 `202` 与 Operation。
+契约约定：写请求需要 `Idempotency-Key`（8 至 200 个字符）与 `X-Request-Id`，跨机再带 `Authorization: Bearer` 服务令牌；资源读取带 `ETag`；列表统一返回 `{"items":[],"nextCursor":null}`；错误统一返回 `{"error":{"code","message","fieldErrors","requestId","retryable"}}`；异步动作返回 `202` 与 Operation。
 
 ## 边界
 

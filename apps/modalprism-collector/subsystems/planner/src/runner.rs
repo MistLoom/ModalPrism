@@ -1,10 +1,11 @@
 //! 执行已租约的任务，并把游标、回执和确认放进同一个变更集。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use strata_model::{ChangeSet, ErrorClass, Op, Producer, TaskId, Timestamp};
+use strata_model::{ChangeSet, ErrorClass, FacetKind, Op, Producer, TaskId, Timestamp};
 
 use crate::cadence::{CadenceInput, signal_of};
 use crate::error::PlannerError;
@@ -49,6 +50,12 @@ pub struct TaskSuccess {
     pub follows: Vec<strata_model::AccessTask>,
     /// 批式路径已逐批提交（每页 apply + 游标）：`ops` 为空，`succeed` 只记账不再重复提交。
     pub ops_committed: bool,
+    /// 本次执行是否走到了区间上界（补历史用）。
+    ///
+    /// 判据见 `adapters::Compiled::range_complete`：给了 `until` 且本批确有更新
+    /// 的条目。为真表示这一区间已取完，可以把补齐标为完成；为假不得显示为已补齐
+    /// ——接口分页上限、单次条目上限或来源侧截断都会让一次任务只覆盖部分区间。
+    pub range_complete: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -81,6 +88,33 @@ pub trait Handler: Send + Sync {
     }
 }
 
+/// 本批是否写入了原文快照（raw facet）。采集位置的推进条件是「该条原文已成功追加
+/// 写入」：没有原文落库的批次（识别产物、空页等）不得携带游标推进。
+fn has_raw_write(ops: &[Op]) -> bool {
+    ops.iter().any(|op| {
+        matches!(
+            op,
+            Op::PutFacet {
+                kind: FacetKind::Raw,
+                ..
+            }
+        )
+    })
+}
+
+/// 剥掉 handler 自带的 cursor/backfillCursor SetState：采集位置由 runner 按
+/// 轨道决定，不让执行侧绕过轨道直接写另一套。批式提交与一次性结算两条路径
+/// 共用，保证对同一契约表现一致。
+fn strip_cursor_ops(ops: &mut Vec<Op>) {
+    ops.retain(|op| {
+        !matches!(
+            op,
+            Op::SetState { scope, .. }
+                if scope == "cursor" || scope == "backfillCursor"
+        )
+    });
+}
+
 /// 批式执行的提交口：runner 侧实现，逐批 `apply` ops 并写入该批结束时的
 /// `accepted_cursor`（带 config_hash 戳）。一批失败不回滚之前已提交的批。
 #[async_trait]
@@ -93,6 +127,11 @@ struct RunCommits<'a, Q: Queue, P: Persist> {
     planner: &'a Planner<Q, P>,
     plan: &'a SourcePlan,
     committed: &'a std::sync::atomic::AtomicUsize,
+    last_had_raw: &'a AtomicBool,
+    /// 按指定地址取一次（singleLocator）不推进该信源的已确认采集位置。
+    advance_cursor: bool,
+    /// 本次执行推进的轨道：日常追加或补历史，两者互不改写。
+    track: strata_model::Track,
 }
 
 #[async_trait]
@@ -101,13 +140,24 @@ impl<Q: Queue, P: Persist> BatchCommit for RunCommits<'_, Q, P> {
         // 逐批提交不带 ack：任务确认只在 succeed 结算时随最终游标提交一次，
         // 同一 ack 重复 apply 会被队列以「任务不存在/已完成」拒绝。
         crate::storage::materialize(self.plan, &ops);
+        let had_raw = has_raw_write(&ops);
+        self.last_had_raw.store(had_raw, Ordering::Release);
+        // 只动本次任务所属轨道：日常追加写 cursor，补历史写 backfillCursor，
+        // 另一套位置原样保留。handler 若自带别的 scope 游标，一律剥掉——
+        // 采集位置由 runner 按轨道决定，不让执行侧绕过轨道直接写另一套。
+        let own_scope = self.track.cursor_scope();
+        strip_cursor_ops(&mut ops);
+        // 原文本批未成功写入时不推进采集位置；识别产物照常入库，游标留给
+        // 下一次真正写入原文的批次。
         if let Some(cursor) = cursor {
-            ops.push(Op::SetState {
-                scope: "cursor".into(),
-                key: String::new(),
-                value: stamp_hash(cursor, &self.plan.config_hash),
-                expect_version: None,
-            });
+            if had_raw && self.advance_cursor {
+                ops.push(Op::SetState {
+                    scope: own_scope.into(),
+                    key: String::new(),
+                    value: stamp_hash(cursor, &self.plan.config_hash),
+                    expect_version: None,
+                });
+            }
         }
         self.planner
             .queue()
@@ -143,9 +193,12 @@ impl<Q: Queue, P: Persist> Planner<Q, P> {
     ) -> Result<Vec<strata_model::AccessTask>, PlannerError> {
         // 锁只保护计划状态的读改写：抓取是长 I/O，绝不能持锁执行，否则
         // `source_statuses`（信源页、内容页的项目过滤都依赖它）会排在采集之后。
+        // 按本次任务的轨道取已确认位置：日常追赶新、补历史追更早，各读各的。
+        // 混用会让补历史从日常位置开始，或让日常覆盖掉补历史走到的位置。
+        let track = task.track;
         let cursor = self
             .queue()
-            .accepted_cursor(plan.source_id.as_str())
+            .accepted_cursor_on(plan.source_id.as_str(), track)
             .await?;
         let cursor = if plan.migration_generation {
             // 迁移代：保留既有游标，不因 config_hash 翻转而清空回填进度（R11.3）。
@@ -154,11 +207,26 @@ impl<Q: Queue, P: Persist> Planner<Q, P> {
             strip_cursor(cursor, &plan.config_hash)
         };
         let committed = std::sync::atomic::AtomicUsize::new(0);
-        let first = handler.execute_batched(&task, cursor.clone(), &RunCommits {
-            planner: self,
-            plan,
-            committed: &committed,
-        }).await;
+        let last_had_raw = AtomicBool::new(false);
+        // 按指定位置取一次（singleLocator）：本次被接受的执行显式给出了取数地址。
+        // 这次执行即使成功写入原文，也不得推进该信源的已确认日常采集位置；
+        // 判断只看本次执行本身是否 singleLocator，与指定地址是否恰好等于信源
+        // 平时的取数位置无关。日常追加（手动或定时）仍照常推进。
+        let advance_cursor = !task.single_locator;
+        let first = handler
+            .execute_batched(
+                &task,
+                cursor.clone(),
+                &RunCommits {
+                    planner: self,
+                    plan,
+                    committed: &committed,
+                    last_had_raw: &last_had_raw,
+                    advance_cursor,
+                    track,
+                },
+            )
+            .await;
         let outcome = match first {
             Err(error)
                 if error.class == ErrorClass::Transient
@@ -168,16 +236,37 @@ impl<Q: Queue, P: Persist> Planner<Q, P> {
             {
                 // 只有尚未提交任何批（游标未推进）才允许整任务重试；
                 // 已有批提交则不回滚、不重跑，交给下一轮从已接受游标续取。
-                handler.execute_batched(&task, cursor, &RunCommits {
-                    planner: self,
-                    plan,
-                    committed: &committed,
-                }).await
+                handler
+                    .execute_batched(
+                        &task,
+                        cursor,
+                        &RunCommits {
+                            planner: self,
+                            plan,
+                            committed: &committed,
+                            last_had_raw: &last_had_raw,
+                            advance_cursor,
+                            track,
+                        },
+                    )
+                    .await
             }
             other => other,
         };
         match outcome {
-            Ok(success) => self.succeed(plan, &task, success, receipts, now).await,
+            Ok(mut success) => {
+                // 结算游标同样只在原文已写入时推进：批式路径看最后一批是否写入
+                // 原文（最终游标即最后一批游标）；一次性路径看 ops 里是否有原文。
+                let advance = if success.ops_committed {
+                    last_had_raw.load(Ordering::Acquire)
+                } else {
+                    has_raw_write(&success.ops)
+                };
+                if !advance || !advance_cursor {
+                    success.cursor = None;
+                }
+                self.succeed(plan, &task, success, receipts, now).await
+            }
             Err(error) => {
                 self.fail(plan, &task, error, now).await?;
                 Ok(Vec::new())
@@ -196,9 +285,31 @@ impl<Q: Queue, P: Persist> Planner<Q, P> {
         let _guard = self.lock().await;
         if task.reason != strata_model::TaskReason::Schedule {
             // 批式路径已逐批提交，这里不再重复 apply（避免双写）。
-            if !success.ops_committed {
+            // 补历史的补齐结论必须随这次结算一并写入：只靠「跑过一次」判补齐
+            // 会把未走到边界的区间显示成已完成。
+            let mut ops = if success.ops_committed {
+                Vec::new()
+            } else {
+                let mut ops = success.ops.clone();
+                // 一次性路径与批式路径的游标治理保持一致：handler 自带的
+                // cursor/backfillCursor 一律剥掉，采集位置由 runner 按轨道决定。
+                strip_cursor_ops(&mut ops);
+                ops
+            };
+            ops.extend(backfill_state_ops(task, &success));
+            if !ops.is_empty() {
                 self.queue()
-                    .apply(changeset(plan, Some(task.task_id.clone()), success.ops))
+                    .apply(changeset(plan, Some(task.task_id.clone()), ops))
+                    .await?;
+            } else {
+                // 无 ops 也要结算任务本身：`ack` 随 ChangeSet 一起送达，
+                // 只在「有数据变更」时才 apply 会让任务永远停在租用中。
+                //
+                // 实际撞到的是：详情页跟进的批式路径已逐批提交 ops，这里的
+                // ops 为空，于是 ack 从未发出——任务状态一直是 leased、
+                // attempt 恒为 0，每轮被重新租出却从不完成，队列越积越多。
+                self.queue()
+                    .apply(changeset(plan, Some(task.task_id.clone()), Vec::new()))
                     .await?;
             }
             // 向量写入阶段：只在任务显式开启 vectorize 时触发；once 默认不等
@@ -241,7 +352,13 @@ impl<Q: Queue, P: Persist> Planner<Q, P> {
             .cursor
             .clone()
             .map(|value| stamp_hash(value, &plan.config_hash));
-        let ops = changeset_ops(&success, cursor);
+        let ops = {
+            let mut ops = changeset_ops(&success, cursor, task.track);
+            // 补齐结论对两条结算路径都要写：补历史当前只由人工下达，
+            // 但「按周期补历史」如果将来打开，结论同样不能缺。
+            ops.extend(backfill_state_ops(task, &success));
+            ops
+        };
         crate::storage::materialize(plan, &ops);
         self.save(&db).await?;
         self.queue()
@@ -266,7 +383,9 @@ impl<Q: Queue, P: Persist> Planner<Q, P> {
         if !task.vectorize {
             return Ok(());
         }
-        self.queue().trigger_vectorize(task.source_id.as_str()).await
+        self.queue()
+            .trigger_vectorize(task.source_id.as_str())
+            .await
     }
 
     async fn fail(
@@ -532,7 +651,41 @@ fn stamp_hash(value: Value, hash: &str) -> Value {
     }
 }
 
-fn changeset_ops(success: &TaskSuccess, cursor: Option<Value>) -> Vec<Op> {
+/// 补历史任务的补齐结论，落成一条状态。
+///
+/// 方案第 14.4 节：补齐的判据是「走到空页或到达指定边界」，不是「执行过一次」。
+/// 只有本次拿到了 `until` 边界并且确实走到了上界，才记为已补齐；否则记为未补齐
+/// 并保留本次请求的范围，供下一次按剩余区间继续。
+///
+/// 结论按 (source, track) 一个位置，不按任务累积：后一次补历史覆盖前一次，
+/// 因为「这个区间补完了没有」只对最近一次下达的范围有意义。
+///
+/// 非补历史任务不产生这条状态：日常追加没有区间补齐的概念，写进去只会让
+/// 数据来源视图把日常追加也显示成「未补齐」。
+fn backfill_state_ops(task: &strata_model::AccessTask, success: &TaskSuccess) -> Vec<Op> {
+    if task.track != strata_model::Track::Backfill {
+        return Vec::new();
+    }
+    let complete = success.range_complete;
+    vec![Op::SetState {
+        scope: "backfillRange".into(),
+        key: String::new(),
+        value: json!({
+            "complete": complete,
+            "since": task.since,
+            "until": task.until,
+            "limit": task.limit,
+            "checkedAt": stamp(Timestamp::now()).ok(),
+        }),
+        expect_version: None,
+    }]
+}
+
+fn changeset_ops(
+    success: &TaskSuccess,
+    cursor: Option<Value>,
+    track: strata_model::Track,
+) -> Vec<Op> {
     // 批式路径：ops 已逐批提交，这里只结算最终游标（幂等重写同一位置）。
     let mut ops = if success.ops_committed {
         Vec::new()
@@ -541,7 +694,7 @@ fn changeset_ops(success: &TaskSuccess, cursor: Option<Value>) -> Vec<Op> {
     };
     if let Some(cursor) = cursor {
         ops.push(Op::SetState {
-            scope: "cursor".into(),
+            scope: track.cursor_scope().into(),
             key: String::new(),
             value: cursor,
             expect_version: None,
@@ -565,7 +718,11 @@ fn changeset_ops(success: &TaskSuccess, cursor: Option<Value>) -> Vec<Op> {
 fn changeset(plan: &SourcePlan, ack: Option<TaskId>, mut ops: Vec<Op>) -> ChangeSet {
     for op in &mut ops {
         if let Op::SetState { scope, key, .. } = op {
-            if scope == "cursor" && key.is_empty() {
+            // 游标与补齐结论都以信源为键：日常与补历史两套位置各自成形，
+            // 补齐结论也只在「哪个信源的哪个区间」上有意义。
+            if (scope == "cursor" || scope == "backfillCursor" || scope == "backfillRange")
+                && key.is_empty()
+            {
                 *key = plan.source_id.as_str().to_string();
             }
         }

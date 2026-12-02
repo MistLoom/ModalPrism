@@ -20,6 +20,20 @@ use crate::{
     Error, PaidReceipts, Services, TaskHandler, capacities, plans, policy_of, snapshot_interval,
 };
 
+/// 一次采集的区间条件。三项都可缺省，缺省即不设限。
+///
+/// 与进度的分工：进度决定从哪继续，区间决定本次接受哪些条目。因此它随任务走，
+/// 不写进信源或计划声明——声明是长期取数安排，区间只对这一次生效。
+#[derive(Clone, Debug, Default)]
+pub struct TaskRange {
+    /// 业务时间下界（含），RFC3339。
+    pub since: Option<String>,
+    /// 业务时间上界（含），RFC3339。
+    pub until: Option<String>,
+    /// 本次接受的条目数上限。
+    pub limit: Option<u64>,
+}
+
 /// 存储路径。`committer.status` 的形状由这里固定。
 #[derive(serde::Serialize)]
 pub struct StoragePaths {
@@ -74,6 +88,29 @@ pub struct EgressStatus {
 pub struct RunOutcome {
     pub nacked: Option<String>,
     pub follows: Vec<AccessTask>,
+}
+
+/// 补历史的状态：位置与最近一次补齐结论。
+///
+/// `range` 为 null 表示该信源从未跑过补历史；有值时 `complete` 才是「这段区间
+/// 是否已经补齐」的结论。两者都不得由「任务执行过」推断。
+#[derive(Clone, Debug, Default)]
+pub struct BackfillState {
+    pub cursor: Option<Value>,
+    pub range: Option<Value>,
+}
+
+/// 全部信源的游标索引，供计划详情一次取全量。
+///
+/// 键是裸信源 slug（不含 `source/` 前缀）：任务表内部带前缀，接口对外统一裸 slug，
+/// 索引在这里就统一掉，调用方不必各自去前缀。
+#[derive(Clone, Debug, Default)]
+pub struct CursorIndex {
+    pub accepted: std::collections::BTreeMap<String, Value>,
+    pub backfill: std::collections::BTreeMap<String, Value>,
+    pub visible: std::collections::BTreeMap<String, Value>,
+    /// 每个信源的累计产出条数（跨全部日桶），与 `totalItems` 上限判定同源。
+    pub yields: std::collections::BTreeMap<String, u64>,
 }
 
 /// 一轮派发的结果。
@@ -258,8 +295,7 @@ impl Services {
         let cancelled = self.strata.cancel_task(task_id).await?;
         // 显式取消同样广播 job.cancelled，任务体可能已不在队列（幂等返回）。
         if let Ok(Some(stored)) = self.strata.read_task(task_id).await {
-            self.events
-                .job_cancelled(&stored.task, "任务被显式取消");
+            self.events.job_cancelled(&stored.task, "任务被显式取消");
         }
         Ok(cancelled)
     }
@@ -419,6 +455,77 @@ impl Services {
         Ok((accepted, visible, cumulative))
     }
 
+    /// 补历史的两项：`backfillCursor` 与最近一次补齐结论。
+    ///
+    /// 补齐结论由执行侧按「走到空页或到达指定边界」写入，不按「跑过一次」推断；
+    /// 没有跑过补历史时两项都为 null，视图据此显示「未安排」而不是「已补齐」。
+    pub async fn backfill_state(&self, source: &str) -> Result<BackfillState, Error> {
+        let cursor = self
+            .planner
+            .queue()
+            .accepted_cursor_on(source, strata_model::Track::Backfill)
+            .await?;
+        let range = match self.strata().state("backfillRange", source).await {
+            Ok(found) => found.map(|state| state.value),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(BackfillState { cursor, range })
+    }
+
+    /// 全部信源的后补历史状态，一次读取。
+    ///
+    /// 与逐个 `backfill_state` 的区别是复杂度：逐键查每次都要加载一份完整状态视图，
+    /// 信源数量一多，一次计划详情就会变成几十秒——页面表现为「进度一直转」。
+    /// 批量按 scope 读一次，复杂度与信源数量脱钩。
+    pub async fn backfill_states(&self) -> Result<std::collections::BTreeMap<String, Value>, Error> {
+        let rows = self
+            .strata()
+            .states("backfillRange")
+            .await
+            .map_err(Error::from)?;
+        // 键统一成裸 slug：状态里存的是 `source/<slug>`，调用方按接口对外
+        // 的裸 slug 取值。不统一的话这里永远查不到，补齐结论会静默丢成 null。
+        Ok(rows
+            .into_iter()
+            .map(|(key, value)| {
+                let bare = key.strip_prefix("source/").unwrap_or(&key).to_string();
+                (bare, value.value)
+            })
+            .collect())
+    }
+
+    /// 计划详情要用的全部游标，一次读齐。
+    ///
+    /// 逐信源查是三次全量视图加载／条（accepted、backfill、visible），
+    /// 再叠加累计产出；25 个信源就会变成几十秒。这里按 scope 各读一次，
+    /// 由调用方在内存里按信源取，复杂度与信源数量脱钩。
+    pub async fn cursor_index(&self) -> Result<CursorIndex, Error> {
+        let mut accepted = std::collections::BTreeMap::new();
+        let mut backfill = std::collections::BTreeMap::new();
+        let mut visible = std::collections::BTreeMap::new();
+        for (key, value) in self.strata().states("cursor").await.map_err(Error::from)? {
+            let bare = key.strip_prefix("source/").unwrap_or(&key).to_string();
+            accepted.insert(bare.clone(), value.value.clone());
+            visible.insert(bare, value.value);
+        }
+        for (key, value) in self
+            .strata()
+            .states("backfillCursor")
+            .await
+            .map_err(Error::from)?
+        {
+            let bare = key.strip_prefix("source/").unwrap_or(&key).to_string();
+            backfill.insert(bare, value.value);
+        }
+        let yields = self.planner.cumulative_yields().await?;
+        Ok(CursorIndex {
+            accepted,
+            backfill,
+            visible,
+            yields,
+        })
+    }
+
     /// 执行一个任务。信源已从配置里消失时改成 nack。
     ///
     /// 手动任务不依赖计划覆盖：未被任何一等计划覆盖的信源用 `plans::manual_plan`
@@ -430,7 +537,9 @@ impl Services {
             .into_iter()
             .find(|plan| plan.source_id == task.source_id)
             .or_else(|| match task.reason {
-                TaskReason::Manual => plans::manual_plan(&snapshot, task.source_id.as_str(), self.data_dir()),
+                TaskReason::Manual => {
+                    plans::manual_plan(&snapshot, task.source_id.as_str(), self.data_dir())
+                }
                 _ => None,
             })
         else {
@@ -560,12 +669,20 @@ impl Services {
     ///
     /// `locator` 提供时把取数目标换成这个地址（点位采集），其余字段沿用信源声明；
     /// 只对按地址取数的信源开放，其它形态（查询、接口端点、推送）拒绝。
+    ///
+    /// `single_locator` 标记本次下达是「按指定位置取一次」（singleLocator）：
+    /// 该执行即使成功写入原文，也不推进信源的已确认日常采集位置。
+    ///
+    /// `track` 指定本次执行推进哪一套进度：日常追加或补历史。两套位置互不改写。
     pub async fn task_create(
         &self,
         source: &str,
         queue: Option<QueueName>,
         run_now: bool,
         locator: Option<String>,
+        single_locator: bool,
+        track: strata_model::Track,
+        range: TaskRange,
     ) -> Result<TaskRow, Error> {
         let applied = self.config.applied();
         let mut plan = plans::plans_of(&applied, self.data_dir())
@@ -584,20 +701,51 @@ impl Services {
             }
             plan.locator = Locator::Url { url };
         }
-        let task = planner::make_task(&plan, TaskReason::Manual, Timestamp::now())?;
+        let mut task = planner::make_task(&plan, TaskReason::Manual, Timestamp::now())?;
+        task.single_locator = single_locator;
+        task.track = track;
+        // 区间条件随任务走：执行侧按它过滤本次接受的条目，不落进信源声明
+        // ——声明是长期取数安排，区间是这一次的范围。
+        task.since = range.since.clone();
+        task.until = range.until.clone();
+        task.limit = range.limit;
         let new_id = task.task_id.clone();
         let source_str = plan.source_id.as_str().to_string();
         let locator_json = task.locator_key();
         self.strata.enqueue(std::slice::from_ref(&task)).await?;
         // 入队对同 source+locator 的活跃任务去重：这条新任务可能被跳过而不入库。
-        // 解析出真正活跃的那条，避免对不存在的新 id 直接 run/回读而误报「任务不存在」。
+        //
+        // 但不能因此「借用」一条参数不同的活跃任务来执行本次请求：旧任务的
+        // `track`、`since`、`until` 都是它自己的，借用会把这些参数静默丢掉，
+        // 表现为「补历史下达成功、实际跑的却是日常追加」。轨道或区间不同时
+        // 明确报「已有活跃任务」，由调用方等待上一轮结束后重下。
         let effective_id = match self.strata.task_row(&new_id).await? {
             Some(_) => new_id,
-            None => self
-                .strata
-                .active_task_id(&source_str, &locator_json)
-                .await?
-                .ok_or_else(|| Error::new("信源已有活跃任务"))?,
+            None => {
+                let active = self
+                    .strata
+                    .active_task_id(&source_str, &locator_json)
+                    .await?
+                    .ok_or_else(|| Error::new("信源已有活跃任务"))?;
+                let active_task = self
+                    .strata
+                    .read_task(&active)
+                    .await?
+                    .ok_or_else(|| Error::new("信源已有活跃任务"))?;
+                // 同一轨道、同一区间的重复下达可以直接复用（等幂意图相同）；
+                // 参数不同则拒绝，不把本次请求的参数丢弃。
+                let same_intent = active_task.task.track == task.track
+                    && active_task.task.since == task.since
+                    && active_task.task.until == task.until
+                    && active_task.task.limit == task.limit
+                    && active_task.task.single_locator == task.single_locator;
+                if !same_intent {
+                    return Err(Error::new(
+                        "同一信源已有参数不同的活跃任务；等它结束后再下达本次请求",
+                    ));
+                }
+                active
+            }
         };
         if run_now {
             self.run_task_by_id(&effective_id).await?;

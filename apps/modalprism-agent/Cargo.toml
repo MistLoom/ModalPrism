@@ -24,6 +24,7 @@ tokio.workspace = true
 type_article = { path = "../../abilitys/types/type_article" }
 type_hotlist = { path = "../../abilitys/types/type_hotlist" }
 types = { path = "../modalprism-domain/types" }
+wire.workspace = true
 
 [dev-dependencies]
 config = { path = "../modalprism-domain/config" }

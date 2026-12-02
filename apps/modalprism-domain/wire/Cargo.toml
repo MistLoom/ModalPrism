@@ -1,0 +1,15 @@
+[package]
+name = "wire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "写请求约定：双头、长度规则与服务令牌，服务端校验与自有调用方共用"
+publish = false
+
+[dependencies]
+reqwest.workspace = true
+ulid.workspace = true
+
+[lints]
+workspace = true

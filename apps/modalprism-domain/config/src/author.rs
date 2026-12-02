@@ -8,7 +8,7 @@
 
 use std::borrow::Cow;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ordered_float::OrderedFloat;
 use saphyr::{Mapping, Scalar, Yaml, YamlEmitter};
@@ -26,9 +26,77 @@ pub struct Draft {
 }
 
 /// 写入结果。`file` 是相对配置目录的路径。
+#[derive(Debug)]
 pub struct Saved {
     pub id: String,
     pub file: String,
+}
+
+/// 某份声明当前的落盘位置：写盘根优先，其次叠加目录（后加载者覆盖前者），最后主目录。
+///
+/// 同一份声明可能只存在于主目录（出厂自带）或被叠加目录覆盖过；读取必须按加载
+/// 顺序找到真正生效的那一份，否则改写的是一份不被加载的副本。
+fn locate(dir: &Path, options: &LoadOptions, folder: &str, slug: &str) -> Option<PathBuf> {
+    let mut roots: Vec<&Path> = Vec::new();
+    if let Some(root) = options.write_dir.as_deref() {
+        roots.push(root);
+    }
+    roots.extend(options.extra_dirs.iter().map(PathBuf::as_path));
+    roots.push(dir);
+    for root in roots {
+        for extension in ["yaml", "yml"] {
+            let path = root.join(folder).join(format!("{slug}.{extension}"));
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// 声明应当写到哪里。
+///
+/// 未配置写盘根时写主配置目录。配置了就必须落在其中，并且保留已有文件的扩展名：
+/// 同一 slug 落成 `a.yaml` 与 `a.yml` 两份会被加载器判成重复声明。
+fn write_path(
+    dir: &Path,
+    options: &LoadOptions,
+    folder: &str,
+    slug: &str,
+) -> Result<PathBuf, Error> {
+    let root = options
+        .write_root(dir)
+        .map_err(|message| invalid("", message))?;
+    for extension in ["yaml", "yml"] {
+        let candidate = root.join(folder).join(format!("{slug}.{extension}"));
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Ok(root.join(folder).join(format!("{slug}.yaml")))
+}
+
+/// 声明是否只存在于主配置目录，即出厂自带、不属于任何项目配置根。
+///
+/// 只有配置了写盘根时才有「出厂那份」与「项目那份」之分：未配置时主目录就是
+/// 写盘目标，改写与删除都直接作用在那里，与改造前行为一致。
+fn is_shipped(dir: &Path, options: &LoadOptions, folder: &str, slug: &str) -> bool {
+    if options.write_dir.is_none() {
+        return false;
+    }
+    let Some(path) = locate(dir, options, folder, slug) else {
+        return false;
+    };
+    let Some(root) = path.parent().and_then(Path::parent) else {
+        return false;
+    };
+    match root.canonicalize() {
+        Ok(root) => match dir.canonicalize() {
+            Ok(base) => root == base,
+            Err(_) => false,
+        },
+        Err(_) => false,
+    }
 }
 
 impl Draft {
@@ -225,11 +293,19 @@ pub fn templates() -> Value {
 pub fn create(dir: &Path, options: &LoadOptions, draft: &Draft) -> Result<Saved, Error> {
     let (folder, prefix) = folder_of(&draft.kind)?;
     let slug = check_slug(&draft.slug)?;
-    let target = dir.join(folder).join(format!("{slug}.yaml"));
-    let file = format!("{folder}/{slug}.yaml");
-    if target.exists() {
+    // 已存在同 slug 的声明时不得另写一份：会与既有那份同时被加载，
+    // 变成重复声明；调用方本意是改写，应走 `update`。
+    if locate(dir, options, folder, &slug).is_some() {
+        let file = format!("{folder}/{slug}.yaml");
         return Err(invalid(&file, "同名声明已经存在"));
     }
+    let target = write_path(dir, options, folder, &slug)?;
+    let root = target
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(dir)
+        .to_path_buf();
+    let file = relative_file(&root, &target, folder, &slug);
     let mut doc = draft
         .doc
         .as_object()
@@ -256,13 +332,43 @@ pub fn create(dir: &Path, options: &LoadOptions, draft: &Draft) -> Result<Saved,
     })
 }
 
+/// 写入结果里的相对路径：写盘根与主目录可能不同，回显要按实际位置给。
+fn relative_file(root: &Path, target: &Path, folder: &str, slug: &str) -> String {
+    target
+        .strip_prefix(root)
+        .ok()
+        .and_then(|path| path.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{folder}/{slug}.yaml"))
+}
+
 /// 改写一份已存在的声明；校验失败时恢复写入前的原文。
+///
+/// 只改写当前生效的那一份（写盘根优先，其次叠加目录，最后主目录）。出厂自带且
+/// 未被改写过的声明，改写时落到写盘根——否则一改就把上游仓库里的文件改了，
+/// 升级时被覆盖，站点差异看起来像上游能力。
 pub fn update(dir: &Path, options: &LoadOptions, draft: &Draft) -> Result<Saved, Error> {
     let (folder, prefix) = folder_of(&draft.kind)?;
     let slug = check_slug(&draft.slug)?;
-    let target = dir.join(folder).join(format!("{slug}.yaml"));
-    let file = format!("{folder}/{slug}.yaml");
-    let original = fs::read_to_string(&target).map_err(|_| invalid(&file, "声明不存在"))?;
+    let existing = locate(dir, options, folder, &slug);
+    let target = match existing {
+        Some(path) if !is_shipped(dir, options, folder, &slug) => path,
+        Some(_) => write_path(dir, options, folder, &slug)?,
+        None => {
+            let file = format!("{folder}/{slug}.yaml");
+            return Err(invalid(&file, "声明不存在"));
+        }
+    };
+    let root = target
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(dir)
+        .to_path_buf();
+    let file = relative_file(&root, &target, folder, &slug);
+    // 改写落到写盘根时，目标文件可能还不存在（出厂那份仍在主目录）。
+    // 只有「确实不存在」才视为新建副本；读取失败（权限、占用等）必须显式报错，
+    // 否则回滚分支会把已存在的声明文件误删而不是恢复。
+    let original = read_original(&target)?;
     let mut doc = draft
         .doc
         .as_object()
@@ -271,15 +377,43 @@ pub fn update(dir: &Path, options: &LoadOptions, draft: &Draft) -> Result<Saved,
     doc.insert("id".into(), json!(format!("{prefix}/{slug}")));
     doc.insert("kind".into(), json!(prefix));
     stamp_source_type(prefix, &mut doc);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|source| Error::Read {
+            path: parent.display().to_string(),
+            source,
+        })?;
+    }
     write(&target, &Value::Object(doc))?;
     if let Err(error) = validate(dir, options) {
-        restore(&target, &original)?;
+        match &original {
+            Some(text) => restore(&target, text)?,
+            // 原本不存在：把这次新建的副本删掉，回到改写前的状态。
+            None => {
+                let _ = fs::remove_file(&target);
+            }
+        }
         return Err(error);
     }
     Ok(Saved {
         id: format!("{prefix}/{slug}"),
         file,
     })
+}
+
+/// 读取回滚基线：文件存在返回其内容，仅当确实不存在时返回 `None`。
+///
+/// 其余读取失败（权限、占用等）必须显式报错——按「原本不存在」处理会让
+/// 校验失败后的回滚直接删除用户已有的声明文件，一次普通的改写失败
+/// 升级为数据丢失。
+fn read_original(target: &Path) -> Result<Option<String>, Error> {
+    match fs::read_to_string(target) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(Error::Read {
+            path: target.display().to_string(),
+            source,
+        }),
+    }
 }
 
 /// 落盘前为信源补齐有效 `sourceType`。
@@ -303,9 +437,16 @@ fn stamp_source_type(prefix: &str, doc: &mut serde_json::Map<String, Value>) {
 pub fn remove(dir: &Path, options: &LoadOptions, kind: &str, slug: &str) -> Result<Saved, Error> {
     let (folder, prefix) = folder_of(kind)?;
     let slug = check_slug(slug)?;
-    let target = dir.join(folder).join(format!("{slug}.yaml"));
     let file = format!("{folder}/{slug}.yaml");
-    let original = fs::read_to_string(&target).map_err(|_| invalid(&file, "声明不存在"))?;
+    let Some(located) = locate(dir, options, folder, &slug) else {
+        return Err(invalid(&file, "声明不存在"));
+    };
+    // 出厂自带的声明不在这里删：它在主配置目录里，删掉等于改上游仓库；
+    // 且下一次升级会连同文件一起回来，删除看起来「成功了又复活」。
+    if is_shipped(dir, options, folder, &slug) {
+        return Err(invalid(&file, "该声明由配置根提供，不能删除；可以停用"));
+    }
+    let original = fs::read_to_string(&located).map_err(|_| invalid(&file, "声明不存在"))?;
     let doc = yaml::parse_value(&file, &original).map_err(|message| invalid(&file, message))?;
     if prefix == "adapter" && builtin_adapter(&doc) {
         return Err(invalid(&file, "内置适配器不能删除，可以停用或改写"));
@@ -327,9 +468,9 @@ pub fn remove(dir: &Path, options: &LoadOptions, kind: &str, slug: &str) -> Resu
     } else {
         Vec::new()
     };
-    fs::remove_file(&target).map_err(|_| invalid(&file, "删除失败"))?;
+    fs::remove_file(&located).map_err(|_| invalid(&file, "删除失败"))?;
     if let Err(error) = validate(dir, options) {
-        restore(&target, &original)?;
+        restore(&located, &original)?;
         return Err(error);
     }
     // R5.3：级联删除该信源独占、现已无人引用的绑定；共享绑定保留。
@@ -424,6 +565,9 @@ fn cascade_orphan_bindings(
 }
 
 /// 启用或停用一份声明。
+///
+/// 出厂自带的声明被停用时，状态要落到写盘根的一份副本上：改主目录的文件等于改上游
+/// 仓库；而只返回成功不落盘，界面下次读到仍是启用，等于「停用没生效」。
 pub fn toggle(
     dir: &Path,
     options: &LoadOptions,
@@ -433,18 +577,47 @@ pub fn toggle(
 ) -> Result<Saved, Error> {
     let (folder, prefix) = folder_of(kind)?;
     let slug = check_slug(slug)?;
-    let target = dir.join(folder).join(format!("{slug}.yaml"));
     let file = format!("{folder}/{slug}.yaml");
-    let original = fs::read_to_string(&target).map_err(|_| invalid(&file, "声明不存在"))?;
-    let doc = yaml::parse_value(&file, &original).map_err(|message| invalid(&file, message))?;
+    let Some(located) = locate(dir, options, folder, &slug) else {
+        return Err(invalid(&file, "声明不存在"));
+    };
+    let shipped = is_shipped(dir, options, folder, &slug);
+    let target = if shipped {
+        write_path(dir, options, folder, &slug)?
+    } else {
+        located.clone()
+    };
+    let root = target
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(dir)
+        .to_path_buf();
+    let file = relative_file(&root, &target, folder, &slug);
+    // 出厂那份的内容是改写的基础；写盘根已有的副本优先（此前已停用过）。
+    let source = fs::read_to_string(&target)
+        .or_else(|_| fs::read_to_string(&located))
+        .map_err(|_| invalid(&file, "声明不存在"))?;
+    let original = read_original(&target)?;
+    let doc = yaml::parse_value(&file, &source).map_err(|message| invalid(&file, message))?;
     let mut object = doc
         .as_object()
         .cloned()
         .ok_or_else(|| invalid(&file, "声明必须是对象"))?;
     object.insert("enabled".into(), Value::Bool(enabled));
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|source| Error::Read {
+            path: parent.display().to_string(),
+            source,
+        })?;
+    }
     write(&target, &Value::Object(object))?;
     if let Err(error) = validate(dir, options) {
-        restore(&target, &original)?;
+        match &original {
+            Some(text) => restore(&target, text)?,
+            None => {
+                let _ = fs::remove_file(&target);
+            }
+        }
         return Err(error);
     }
     Ok(Saved {
@@ -522,7 +695,11 @@ pub fn entries(dir: &Path, kind: &str) -> Result<Vec<Entry>, Error> {
     entries_from(dir, kind, &crate::load::overlay_dirs_from_env())
 }
 
-fn entries_from(dir: &Path, kind: &str, extra_dirs: &[std::path::PathBuf]) -> Result<Vec<Entry>, Error> {
+fn entries_from(
+    dir: &Path,
+    kind: &str,
+    extra_dirs: &[std::path::PathBuf],
+) -> Result<Vec<Entry>, Error> {
     let mut out = read_entries(dir, kind)?;
     for extra in extra_dirs {
         if !extra.is_dir() {
@@ -969,6 +1146,188 @@ fn to_saphyr(value: &Value) -> Yaml<'static> {
 mod tests {
     use super::*;
 
+    /// 配置了写盘根时，新建的声明落在写盘根，主配置目录不得新增文件。
+    ///
+    /// 这是「项目级声明不进上游仓库」的可执行判据：下游项目的叠加目录就是它的
+    /// 配置根，写进主目录等于写进上游仓库，升级时被覆盖。
+    #[test]
+    fn create_writes_into_the_configured_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        seed_config(dir.path());
+        let options = LoadOptions {
+            extra_dirs: vec![project.path().to_path_buf()],
+            write_dir: Some(project.path().to_path_buf()),
+            ..LoadOptions::default()
+        };
+        let saved = create(
+            dir.path(),
+            &options,
+            &Draft {
+                kind: "source".into(),
+                slug: "demo".into(),
+                doc: json!({
+                    "name": "demo",
+                    "access": {"accessor": "accessor/rss", "locator": {"url": "https://example.com/feed"}},
+                    "pipeline": [{"run": ["adapter/feed-items"]}],
+                    "admission": {},
+                }),
+            },
+        )
+        .expect("写入写盘根");
+        assert_eq!(saved.id, "source/demo");
+        assert!(project.path().join("sources/demo.yaml").is_file());
+        assert!(
+            !dir.path().join("sources/demo.yaml").exists(),
+            "主配置目录不得新增声明"
+        );
+        // 写盘根里的声明必须真的被加载，否则「保存成功但不生效」。
+        let snapshot = crate::validate(dir.path(), &options).expect("整库校验");
+        assert!(snapshot.modules.contains_key("source/demo"));
+    }
+
+    /// 改写出厂自带的声明时，结果落在写盘根，主目录那份保持原样。
+    #[test]
+    fn update_of_a_shipped_declaration_lands_in_the_configured_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        seed_config(dir.path());
+        let created = create_plain_source(dir.path(), "demo");
+        assert_eq!(created.id, "source/demo");
+        let shipped = fs::read_to_string(dir.path().join("sources/demo.yaml")).unwrap();
+        let options = LoadOptions {
+            extra_dirs: vec![project.path().to_path_buf()],
+            write_dir: Some(project.path().to_path_buf()),
+            ..LoadOptions::default()
+        };
+        update(
+            dir.path(),
+            &options,
+            &Draft {
+                kind: "source".into(),
+                slug: "demo".into(),
+                doc: json!({
+                    "name": "改写后",
+                    "access": {"accessor": "accessor/rss", "locator": {"url": "https://example.com/feed"}},
+                    "pipeline": [{"run": ["adapter/feed-items"]}],
+                    "admission": {},
+                }),
+            },
+        )
+        .expect("改写落到写盘根");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("sources/demo.yaml")).unwrap(),
+            shipped,
+            "主配置目录那份不得被改写"
+        );
+        let overridden = fs::read_to_string(project.path().join("sources/demo.yaml")).unwrap();
+        assert!(overridden.contains("改写后"));
+        let snapshot = crate::validate(dir.path(), &options).expect("整库校验");
+        assert_eq!(snapshot.modules["source/demo"]["name"], json!("改写后"));
+    }
+
+    /// 停用出厂自带的声明同样落在写盘根，且必须真的生效。
+    #[test]
+    fn toggle_of_a_shipped_declaration_lands_in_the_configured_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        seed_config(dir.path());
+        create_plain_source(dir.path(), "demo");
+        let options = LoadOptions {
+            extra_dirs: vec![project.path().to_path_buf()],
+            write_dir: Some(project.path().to_path_buf()),
+            ..LoadOptions::default()
+        };
+        toggle(dir.path(), &options, "source", "demo", false).expect("停用落到写盘根");
+        let overridden = fs::read_to_string(project.path().join("sources/demo.yaml")).unwrap();
+        assert!(overridden.contains("enabled: false"));
+        let base = fs::read_to_string(dir.path().join("sources/demo.yaml")).unwrap();
+        assert!(!base.contains("enabled: false"), "主目录那份不得被停用");
+        let snapshot = crate::validate(dir.path(), &options).expect("整库校验");
+        assert_eq!(snapshot.modules["source/demo"]["enabled"], json!(false));
+    }
+
+    /// 出厂自带的声明不能被删除：删除只对写盘根里存在的副本生效。
+    #[test]
+    fn shipped_declarations_cannot_be_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        seed_config(dir.path());
+        create_plain_source(dir.path(), "demo");
+        let options = LoadOptions {
+            extra_dirs: vec![project.path().to_path_buf()],
+            write_dir: Some(project.path().to_path_buf()),
+            ..LoadOptions::default()
+        };
+        let error = remove(dir.path(), &options, "source", "demo").expect_err("应拒绝删除");
+        assert!(
+            error.to_string().contains("不能删除"),
+            "错误应说明不可删除: {error}"
+        );
+        assert!(dir.path().join("sources/demo.yaml").is_file());
+    }
+
+    /// 写盘根不在叠加目录里时直接拒绝：那种配置下保存会成功，但加载器看不到它。
+    #[test]
+    fn write_root_outside_overlay_dirs_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        seed_config(dir.path());
+        let options = LoadOptions {
+            extra_dirs: vec![project.path().to_path_buf()],
+            write_dir: Some(elsewhere.path().to_path_buf()),
+            ..LoadOptions::default()
+        };
+        let error = create(
+            dir.path(),
+            &options,
+            &Draft {
+                kind: "source".into(),
+                slug: "demo".into(),
+                doc: json!({"name": "demo"}),
+            },
+        )
+        .expect_err("写盘根不在叠加目录时应拒绝");
+        assert!(error.to_string().contains("不会被加载"), "{error}");
+        assert!(!elsewhere.path().join("sources/demo.yaml").exists());
+    }
+
+    /// 新建时若写盘根与主目录都没有该 slug 才算新声明；只在主目录有也算已存在。
+    #[test]
+    fn create_rejects_a_slug_that_already_exists_in_the_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        seed_config(dir.path());
+        create_plain_source(dir.path(), "demo");
+        let options = LoadOptions {
+            extra_dirs: vec![project.path().to_path_buf()],
+            write_dir: Some(project.path().to_path_buf()),
+            ..LoadOptions::default()
+        };
+        let error = create(
+            dir.path(),
+            &options,
+            &Draft {
+                kind: "source".into(),
+                slug: "demo".into(),
+                doc: json!({"name": "另一份"}),
+            },
+        )
+        .expect_err("同 slug 已存在时应拒绝");
+        assert!(error.to_string().contains("已经存在"), "{error}");
+        assert!(!project.path().join("sources/demo.yaml").exists());
+    }
+
+    /// 未配置写盘根时行为不变：仍写主配置目录。
+    #[test]
+    fn default_options_keep_writing_into_the_base() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_config(dir.path());
+        create_plain_source(dir.path(), "local");
+        assert!(dir.path().join("sources/local.yaml").is_file());
+    }
+
     #[test]
     fn overlay_dir_replaces_same_slug_and_appends_new_files() {
         let dir = tempfile::tempdir().unwrap();
@@ -1152,6 +1511,26 @@ mod tests {
         .expect("创建绑定信源")
     }
 
+    /// 不带绑定的普通订阅源，用于验证落盘位置这类与绑定无关的行为。
+    fn create_plain_source(dir: &Path, slug: &str) -> Saved {
+        create(
+            dir,
+            &LoadOptions::default(),
+            &Draft {
+                kind: "source".into(),
+                slug: slug.into(),
+                doc: json!({
+                    "name": slug,
+                    "access": {"accessor": "accessor/rss", "locator": {"url": "https://example.com/feed"}},
+                    "pipeline": [{"run": ["adapter/feed-items"]}],
+                    "schedule": {"interval": "1h"},
+                    "admission": {},
+                }),
+            },
+        )
+        .expect("创建订阅源")
+    }
+
     /// 内置适配器即使盘上没有声明文件也要能被信源引用：实现在代码里登记，声明由程序侧
     /// 兜底补进模块表。否则「代码支持的适配器」在配置里写不出来，默认管道与显式引用
     /// 两套语义会对不上。
@@ -1195,7 +1574,10 @@ mod tests {
         )
         .unwrap();
         let snapshot = crate::validate(dir.path(), &LoadOptions::default()).expect("整库校验");
-        assert_eq!(snapshot.modules["adapter/smart-discover"]["name"], json!("自定义智能发现"));
+        assert_eq!(
+            snapshot.modules["adapter/smart-discover"]["name"],
+            json!("自定义智能发现")
+        );
         assert_eq!(
             snapshot.modules["adapter/smart-discover"]["enabled"],
             json!(false)

@@ -26,7 +26,12 @@ pub(crate) fn materialize(plan: &SourcePlan, ops: &[Op]) {
             identities.insert(r#as.clone(), identity.clone());
         }
     }
-    let source_slug = plan.source_id.as_str().split('/').next_back().unwrap_or("item");
+    let source_slug = plan
+        .source_id
+        .as_str()
+        .split('/')
+        .next_back()
+        .unwrap_or("item");
     for op in ops {
         let Op::PutFacet {
             target: Target::Alias(alias),

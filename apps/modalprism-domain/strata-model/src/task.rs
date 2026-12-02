@@ -29,6 +29,42 @@ pub enum QueueName {
     Push,
 }
 
+/// 采集进度的轨道：同一信源上日常追加与补历史各记一套，互不改写。
+///
+/// 两套进度分开存放，而不是用同一个位置兼记两种含义——日常追加从上次结束处
+/// 继续往前追新，补历史往更早的区间走，两者方向相反，混用会让其中一类把
+/// 另一类的位置覆盖掉。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Track {
+    /// 日常追加。沿用 `acceptedCursor`，从已确认位置继续，不重置。
+    #[default]
+    Forward,
+    /// 补历史。使用 `backfillCursor`，只由补历史任务推进。
+    Backfill,
+}
+
+impl Track {
+    /// 该轨道在存储状态里的 scope 名。
+    ///
+    /// 日常追加沿用既有 `cursor`，使升级前已确认的位置继续有效；补历史用单独
+    /// 的 scope，两者不会互相读到或覆盖。
+    pub fn cursor_scope(self) -> &'static str {
+        match self {
+            Track::Forward => "cursor",
+            Track::Backfill => "backfillCursor",
+        }
+    }
+
+    /// 接口与日志里的名字。
+    pub fn label(self) -> &'static str {
+        match self {
+            Track::Forward => "forward",
+            Track::Backfill => "backfill",
+        }
+    }
+}
+
 impl QueueName {
     /// 队列在存储与接口上的名字。
     pub fn label(self) -> &'static str {
@@ -66,6 +102,27 @@ pub struct AccessTask {
     /// 是否要求向量化（第一期第一步只预留与透传，不写向量索引）。
     #[serde(default)]
     pub vectorize: bool,
+    /// 按指定位置取一次（singleLocator）：本次被接受的执行显式给出了取数地址。
+    /// 这类执行即使成功写入原文，也不得推进该信源的已确认日常采集位置；
+    /// 与指定地址是否恰好等于信源平时的取数位置无关。
+    #[serde(default)]
+    pub single_locator: bool,
+    /// 本次执行使用的进度轨道。日常追加与补历史各记一套，互不改写。
+    #[serde(default)]
+    pub track: Track,
+    /// 本次执行的业务时间下界（含），RFC3339。来自补历史任务的范围条件。
+    ///
+    /// 区间是「这次取哪一段」，与进度是两件事：进度决定从哪继续，区间决定本次
+    /// 接受哪些条目。缺业务时间的条目在给了边界时不取——无法判断它是否落在
+    /// 区间内，收下来会让「这一区间已补齐」不可核对。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    /// 本次执行的业务时间上界（含），RFC3339。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+    /// 本次执行接受的条目数上限。覆盖计划额度，只对本次生效。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
     pub generation: u64,
 }
 

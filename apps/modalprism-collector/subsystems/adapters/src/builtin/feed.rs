@@ -261,7 +261,11 @@ fn discovery_from(
                 accessor_spec: serde_json::json!({}),
                 render: input.source.render,
                 priority: 0,
-                needs: Vec::new(),
+                // 必须声明要补的字段：空列表表示「这条跟进不入队」
+                // （见 `Follow::Yes.needs` 的注释），而订阅条目本身只有摘要，
+                // 正文与配图都在详情页上。写成空列表的后果是「跟进永不发生」，
+                // 采集一路成功、入库正文却只有一两句摘要，两侧都不报错。
+                needs: vec!["body".into()],
             },
         )
     };

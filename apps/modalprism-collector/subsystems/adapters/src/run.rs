@@ -18,8 +18,8 @@ use crate::model::{
     AdapterInput, Detection, DraftBody, FacetDraft, Feedback, InputSelector, ReadonlyView,
     RenderMode, SourceView,
 };
-use crate::registry::Registry;
 use crate::prism::Prism;
+use crate::registry::Registry;
 use crate::route::{PartMatch, Step, candidates, needs_detection, schedule};
 use crate::textutil::{essence, params_hash};
 
@@ -71,6 +71,8 @@ pub struct RunOutput {
     pub changeset: strata_model::ChangeSet,
     pub follows: Vec<crate::compile::FollowRequest>,
     pub feedback: Vec<AdapterFeedback>,
+    /// 本批是否走到了区间上界（见 `Compiled::range_complete`）。
+    pub range_complete: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -410,6 +412,7 @@ async fn execute(
         changeset: compiled.changeset,
         follows: compiled.follows,
         feedback,
+        range_complete: compiled.range_complete,
     })
 }
 

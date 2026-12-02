@@ -282,7 +282,7 @@ export interface Task {
   runId?: string;
 }
 
-export interface ContentItem {
+export interface SubjectInstance {
   id: string;
   kind: string;
   title: string;
@@ -330,7 +330,7 @@ export interface ContentFacetBody {
   blob?: Record<string, unknown> | null;
 }
 
-export interface ContentDetail extends ContentItem {
+export interface ContentDetail extends SubjectInstance {
   body: ContentBody | null;
   facets: ContentFacetSummary[];
 }

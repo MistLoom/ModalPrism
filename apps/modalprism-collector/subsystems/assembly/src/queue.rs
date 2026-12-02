@@ -195,9 +195,18 @@ impl planner::Queue for StrataQueue {
     }
 
     async fn accepted_cursor(&self, source: &str) -> Result<Option<Value>, planner::PlannerError> {
+        self.accepted_cursor_on(source, strata_model::Track::Forward)
+            .await
+    }
+
+    async fn accepted_cursor_on(
+        &self,
+        source: &str,
+        track: strata_model::Track,
+    ) -> Result<Option<Value>, planner::PlannerError> {
         Ok(self
             .0
-            .accepted_state("cursor", source)
+            .accepted_state(track.cursor_scope(), source)
             .await
             .map_err(plan_err)?
             .map(|state| state.value))

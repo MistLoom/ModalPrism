@@ -9,7 +9,8 @@ use planner::{
 };
 use serde_json::json;
 use strata_model::{
-    AccessTask, ErrorClass, Locator, QueueName, SourceId, TaskId, TaskReason, Timestamp,
+    AccessTask, Body, ErrorClass, FacetKind, LineageInput, Locator, Op, QueueName, SourceId,
+    Target, TaskId, TaskReason, Timestamp,
 };
 
 fn now() -> Timestamp {
@@ -133,7 +134,28 @@ impl Handler for Script {
             return Err(error.clone());
         }
         Ok(TaskSuccess {
-            ops: Vec::new(),
+            // 游标推进以原文成功写入为前提：脚本每次写入一份 raw facet 快照。
+            ops: vec![
+                Op::Ensure {
+                    identity: "url:https://example.com/post-1".into(),
+                    ns: None,
+                    labels: Default::default(),
+                    r#as: "p0".into(),
+                },
+                Op::PutFacet {
+                    target: Target::Alias("p0".into()),
+                    kind: FacetKind::Raw,
+                    variant: None,
+                    body: Body::Text {
+                        text: "raw body".into(),
+                    },
+                    media_type: None,
+                    lineage: LineageInput {
+                        inputs: Vec::new(),
+                        params_hash: "raw".into(),
+                    },
+                },
+            ],
             cursor: Some(json!({"page": 2})),
             receipt: Some(planner::ReceiptBody {
                 id: "rcpt_1".into(),
@@ -153,6 +175,7 @@ impl Handler for Script {
             adapters: Vec::new(),
             follows: Vec::new(),
             ops_committed: false,
+            range_complete: false,
         })
     }
 }
@@ -386,6 +409,165 @@ async fn accepted_cursor_is_ahead_of_visible_and_receipt_shares_the_changeset() 
     );
 }
 
+// 按指定地址取一次（singleLocator）：即使原文成功写入，也不推进已确认采集位置。
+// 判断看本次执行本身是否 singleLocator（任务上的 single_locator 标记），
+// 即使指定地址与信源平时的取数位置完全相同，同样不得推进。
+#[tokio::test]
+async fn single_locator_manual_run_does_not_advance_accepted_cursor() {
+    let planner = Planner::new(MemoryQueue::new(), MemoryPersist::default());
+    let mut task = planner
+        .tick(std::slice::from_ref(&plan()), &caps(), now())
+        .await
+        .unwrap()
+        .remove(0);
+    task.reason = TaskReason::Manual;
+    task.single_locator = true;
+    // 指定地址与信源平时的取数位置完全相同：仍然不推进。
+    task.locator = plan().locator.clone();
+    let handler = Script {
+        hits: AtomicUsize::new(0),
+        error: None,
+        seen_cursor: std::sync::Mutex::new(None),
+    };
+    planner
+        .run(&plan(), task, &handler, &(), now(), now())
+        .await
+        .unwrap();
+    assert!(
+        planner
+            .queue()
+            .accepted_cursor("source/blog")
+            .await
+            .unwrap()
+            .is_none(),
+        "singleLocator 执行成功写入原文后不得推进 acceptedCursor"
+    );
+
+    // 指定地址与平时取数位置不同：同样不推进。独立队列重走一遍下达。
+    let planner = Planner::new(MemoryQueue::new(), MemoryPersist::default());
+    let mut task = planner
+        .tick(std::slice::from_ref(&plan()), &caps(), now())
+        .await
+        .unwrap()
+        .remove(0);
+    task.reason = TaskReason::Manual;
+    task.single_locator = true;
+    task.locator = Locator::Url {
+        url: "https://example.com/specific-post".into(),
+    };
+    let handler = Script {
+        hits: AtomicUsize::new(0),
+        error: None,
+        seen_cursor: std::sync::Mutex::new(None),
+    };
+    planner
+        .run(&plan(), task, &handler, &(), now(), now())
+        .await
+        .unwrap();
+    assert!(
+        planner
+            .queue()
+            .accepted_cursor("source/blog")
+            .await
+            .unwrap()
+            .is_none(),
+        "singleLocator 执行（地址与平时不同）成功写入原文后同样不得推进 acceptedCursor"
+    );
+}
+
+// 手动下达但未改写定位符（日常追加）：原文写入成功后仍照常推进 acceptedCursor。
+#[tokio::test]
+async fn manual_run_without_locator_override_still_advances_accepted_cursor() {
+    struct Batched;
+    #[async_trait]
+    impl Handler for Batched {
+        async fn execute(
+            &self,
+            _task: &strata_model::AccessTask,
+            _cursor: Option<serde_json::Value>,
+        ) -> Result<TaskSuccess, Classified> {
+            unreachable!("本测试走批式路径")
+        }
+
+        async fn execute_batched(
+            &self,
+            _task: &strata_model::AccessTask,
+            _cursor: Option<serde_json::Value>,
+            sink: &(dyn planner::BatchCommit + Send + Sync),
+        ) -> Result<TaskSuccess, Classified> {
+            sink.commit(
+                vec![
+                    Op::Ensure {
+                        identity: "url:https://example.com/post-1".into(),
+                        ns: None,
+                        labels: Default::default(),
+                        r#as: "p0".into(),
+                    },
+                    Op::PutFacet {
+                        target: Target::Alias("p0".into()),
+                        kind: FacetKind::Raw,
+                        variant: None,
+                        body: Body::Text {
+                            text: "raw body".into(),
+                        },
+                        media_type: None,
+                        lineage: LineageInput {
+                            inputs: Vec::new(),
+                            params_hash: "raw".into(),
+                        },
+                    },
+                ],
+                Some(json!({"page": 2})),
+            )
+            .await
+            .map_err(|e| Classified {
+                class: ErrorClass::Permanent,
+                message: e.to_string(),
+                retry_after: None,
+                retry_at: None,
+            })?;
+            Ok(TaskSuccess {
+                ops: Vec::new(),
+                cursor: Some(json!({"page": 2})),
+                receipt: None,
+                quality: Quality::Ok,
+                selector_miss: false,
+                blocked: false,
+                ttl: None,
+                retry_after: None,
+                cache_max_age: None,
+                expires: None,
+                new_resources: 1,
+                render_level: None,
+                cost: 0,
+                adapters: Vec::new(),
+                follows: Vec::new(),
+                ops_committed: true,
+                range_complete: false,
+            })
+        }
+    }
+    let planner = Planner::new(MemoryQueue::new(), MemoryPersist::default());
+    let mut task = planner
+        .tick(std::slice::from_ref(&plan()), &caps(), now())
+        .await
+        .unwrap()
+        .remove(0);
+    task.reason = TaskReason::Manual;
+    let handler = Batched;
+    planner
+        .run(&plan(), task, &handler, &(), now(), now())
+        .await
+        .unwrap();
+    let accepted = planner
+        .queue()
+        .accepted_cursor("source/blog")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(accepted["page"], 2);
+}
+
 #[tokio::test]
 async fn changed_config_hash_drops_the_validator() {
     let queue = MemoryQueue::new();
@@ -555,6 +737,11 @@ async fn follow_task_is_leased_after_the_source_is_scheduled() {
         batch_key: None,
         pipeline: None,
         vectorize: false,
+        single_locator: false,
+        track: strata_model::Track::Forward,
+        since: None,
+        until: None,
+        limit: None,
         generation: 1,
     };
     planner
@@ -636,6 +823,7 @@ impl Handler for Fixed {
             adapters: Vec::new(),
             follows: Vec::new(),
             ops_committed: false,
+            range_complete: false,
         })
     }
 }
@@ -798,13 +986,80 @@ async fn make_due_retries_a_misconfigured_source_once() {
         .await
         .unwrap();
     assert!(stuck.is_empty());
-    planner
-        .make_due("source/blog", now())
-        .await
-        .unwrap();
+    planner.make_due("source/blog", now()).await.unwrap();
     let retried = planner
         .tick(std::slice::from_ref(&plan()), &caps(), now())
         .await
         .unwrap();
     assert_eq!(retried.len(), 1);
+}
+
+/// 本批没有写入原文（raw facet）时，不得推进 acceptedCursor（阶段 04 冻结约定：
+/// 采集位置只在原文成功追加写入后推进）。
+#[tokio::test]
+async fn cursor_does_not_advance_without_a_raw_write() {
+    struct DerivedOnly;
+    #[async_trait]
+    impl Handler for DerivedOnly {
+        async fn execute(
+            &self,
+            _task: &strata_model::AccessTask,
+            _cursor: Option<serde_json::Value>,
+        ) -> Result<TaskSuccess, Classified> {
+            Ok(TaskSuccess {
+                // 只有识别产物（非 raw 数据面），没有原文快照。
+                ops: vec![Op::PutFacet {
+                    target: Target::Alias("p0".into()),
+                    kind: FacetKind::Md,
+                    variant: None,
+                    body: Body::Text {
+                        text: "derived only".into(),
+                    },
+                    media_type: None,
+                    lineage: LineageInput {
+                        inputs: Vec::new(),
+                        params_hash: "md".into(),
+                    },
+                }],
+                cursor: Some(json!({"page": 2})),
+                receipt: None,
+                quality: Quality::Ok,
+                selector_miss: false,
+                blocked: false,
+                ttl: None,
+                retry_after: None,
+                cache_max_age: None,
+                expires: None,
+                new_resources: 0,
+                render_level: None,
+                cost: 0,
+                adapters: Vec::new(),
+                follows: Vec::new(),
+                ops_committed: false,
+                range_complete: false,
+            })
+        }
+    }
+
+    let queue = MemoryQueue::new();
+    let planner = Planner::new(queue, MemoryPersist::default());
+    let task = planner
+        .tick(std::slice::from_ref(&plan()), &caps(), now())
+        .await
+        .unwrap()
+        .remove(0);
+    let seen = Seen(std::sync::Mutex::new(None));
+    planner
+        .run(&plan(), task, &DerivedOnly, &seen, now(), now())
+        .await
+        .unwrap();
+    assert!(
+        planner
+            .queue()
+            .accepted_cursor("source/blog")
+            .await
+            .unwrap()
+            .is_none(),
+        "没有原文写入时不得推进采集位置"
+    );
 }

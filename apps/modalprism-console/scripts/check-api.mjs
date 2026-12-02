@@ -4,7 +4,7 @@ import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import YAML from "yaml";
 
-const specPath = fileURLToPath(new URL("../../../docs/specs/public-api.openapi.yaml", import.meta.url));
+const specPath = fileURLToPath(new URL("../specs/public-api.openapi.yaml", import.meta.url));
 const apiPath = fileURLToPath(new URL("../src/lib/api.ts", import.meta.url));
 const spec = YAML.parse(fs.readFileSync(specPath, "utf8"));
 const source = fs.readFileSync(apiPath, "utf8");

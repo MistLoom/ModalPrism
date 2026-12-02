@@ -4,8 +4,8 @@
 
 use serde_json::Value;
 
-use crate::AppState;
 use crate::ApiError;
+use crate::AppState;
 
 /// 把模型资源转换成一次调用的声明。密钥优先取文档内置值，其次才是环境变量引用。
 pub(crate) fn model_spec(model: &Value) -> Result<workflow::ModelSpec, ApiError> {
@@ -94,12 +94,16 @@ pub async fn call_model(
     // 显式声明为 null 表示该模型不接受自定义采样参数（思考型模型），保持不发送。
     if model.get("temperature").is_none()
         && spec.temperature.is_none()
-        && let Some(value) = crate::settings::value(state, "ai.temperature").await?.as_f64()
+        && let Some(value) = crate::settings::value(state, "ai.temperature")
+            .await?
+            .as_f64()
     {
         spec.temperature = Some(value as f32);
     }
     if spec.max_tokens.is_none()
-        && let Some(value) = crate::settings::value(state, "ai.maxTokens").await?.as_u64()
+        && let Some(value) = crate::settings::value(state, "ai.maxTokens")
+            .await?
+            .as_u64()
     {
         spec.max_tokens = Some(value.min(u32::MAX as u64) as u32);
     }

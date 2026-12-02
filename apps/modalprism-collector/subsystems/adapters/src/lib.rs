@@ -20,19 +20,18 @@ pub use compile::{
     IdentityHit, IdentityView, MapIdentities, compile,
 };
 pub use error::AdapterError;
-pub use prism::{
-    PRISM_INPUT_LIMIT, Prism, ScanOutcome, ScanRegion, TypeCount, prism_input,
+pub use factor::{
+    FactorMemo, FactorMount, Measure, TextDensity, apply as apply_factors,
+    measure as factor_measure,
 };
 pub use model::{
     AdapterInput, AdapterMeta, AdapterRole, ContentOutput, Declared, Detection, DiscoverOutput,
     Discovery, DiscoveryHints, DraftBody, FacetDraft, Feedback, Follow, InputSelector, LinkDraft,
     LinkTarget, OutputDecl, Probe, Quality, ReadonlyView, RegionHit, RenderMode, SourceView,
 };
-pub use registry::Registry;
-pub use factor::{
-    FactorMount, FactorMemo, Measure, TextDensity, apply as apply_factors, measure as factor_measure,
-};
+pub use prism::{PRISM_INPUT_LIMIT, Prism, ScanOutcome, ScanRegion, TypeCount, prism_input};
 pub use processor::{ContentProcessor, Memo, Mount, TextFilter, apply as apply_processors};
+pub use registry::Registry;
 pub use route::{Candidate, Rule, Step, parse_pipeline};
 pub use run::{
     AdapterFeedback, DetectorChoice, PartBytes, RunOutput, RunRequest, empty_identities, run,

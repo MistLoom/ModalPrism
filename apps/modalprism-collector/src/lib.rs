@@ -3,7 +3,7 @@
 pub mod ops;
 pub mod prism;
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -258,8 +258,14 @@ pub async fn boot_opts(
 }
 
 async fn wait_http(addr: SocketAddr) -> Result<(), assembly::Error> {
+    // 0.0.0.0 这类未指定地址只能用于监听，不能作为连接目标；探测改连本机回环。
+    let probe = if addr.ip().is_unspecified() {
+        SocketAddr::new(Ipv4Addr::LOCALHOST.into(), addr.port())
+    } else {
+        addr
+    };
     for _ in 0..50 {
-        if tokio::net::TcpStream::connect(addr).await.is_ok() {
+        if tokio::net::TcpStream::connect(probe).await.is_ok() {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
