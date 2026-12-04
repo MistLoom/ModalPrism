@@ -53,6 +53,10 @@ async fn run() -> Result<(), assembly::Error> {
                 args.remove(0);
                 return cli_strategy(args).await;
             }
+            "sub" => {
+                args.remove(0);
+                return cli_sub(args).await;
+            }
             "help" | "-h" | "--help" => {
                 print!("{}", mp_help());
                 return Ok(());
@@ -363,6 +367,95 @@ fn mp_verb(name: &str) -> &str {
     } else {
         name
     }
+}
+
+/// mp sub 命令族：数据订阅的常用运维封装（与控制台同一套领域 API）。
+///
+/// `mp sub list|show <id>|create --body '<json>'|enable <id>|disable <id>|remove <id>|records [contentId]|stats`
+/// 全部走领域 API 透传（与 `mp api` 同一套 HTTP 逻辑），支持 `--http` 指定后端。
+async fn cli_sub(rest: Vec<String>) -> Result<(), assembly::Error> {
+    let mut http = None;
+    let mut positional: Vec<String> = Vec::new();
+    let mut iter = rest.into_iter();
+    let Some(verb) = iter.next() else {
+        println!(
+            "用法: mp sub list | show <id> | create --body '<json>' | enable <id> | disable <id> | remove <id> | records [contentId] | stats [--http <后端>]"
+        );
+        return Ok(());
+    };
+    while let Some(arg) = iter.next() {
+        if arg == "--http" {
+            http = Some(
+                iter.next()
+                    .ok_or_else(|| assembly::Error::new("缺少参数值: --http"))?,
+            );
+        } else {
+            positional.push(arg);
+        }
+    }
+    let mut api_args: Vec<String> = Vec::new();
+    if let Some(value) = http {
+        api_args.push("--http".into());
+        api_args.push(value);
+    }
+    let mut values = positional.into_iter();
+    match verb.as_str() {
+        "list" => api_args.push("/subscriptions".into()),
+        "show" => {
+            let id = values
+                .next()
+                .ok_or_else(|| assembly::Error::new("用法: mp sub show <id>"))?;
+            api_args.push(format!("/subscriptions/{id}"));
+        }
+        "create" => {
+            api_args.push("/subscriptions".into());
+            api_args.push("--method".into());
+            api_args.push("POST".into());
+            let body = values
+                .next()
+                .ok_or_else(|| assembly::Error::new("用法: mp sub create --body '<json>'"))?;
+            api_args.push("--body".into());
+            api_args.push(body);
+        }
+        "enable" => {
+            let id = values
+                .next()
+                .ok_or_else(|| assembly::Error::new("用法: mp sub enable <id>"))?;
+            api_args.push(format!("/subscriptions/{id}/enable"));
+            api_args.push("--method".into());
+            api_args.push("POST".into());
+        }
+        "disable" => {
+            let id = values
+                .next()
+                .ok_or_else(|| assembly::Error::new("用法: mp sub disable <id>"))?;
+            api_args.push(format!("/subscriptions/{id}/disable"));
+            api_args.push("--method".into());
+            api_args.push("POST".into());
+        }
+        "remove" => {
+            let id = values
+                .next()
+                .ok_or_else(|| assembly::Error::new("用法: mp sub remove <id>"))?;
+            api_args.push(format!("/subscriptions/{id}"));
+            api_args.push("--method".into());
+            api_args.push("DELETE".into());
+        }
+        "records" => {
+            let mut path = "/subscriptions/records".to_string();
+            if let Some(content_id) = values.next() {
+                path.push_str(&format!("?contentId={content_id}"));
+            }
+            api_args.push(path);
+        }
+        "stats" => api_args.push("/subscriptions/stats".into()),
+        other => {
+            return Err(assembly::Error::new(format!(
+                "未知 sub 动词: {other}（可用: list / show / create / enable / disable / remove / records / stats）"
+            )));
+        }
+    }
+    cli_api(api_args).await
 }
 
 /// mp plan 一级子命令（切片 2）：计划动词上同一套 CLI 与 MCP 主路径。

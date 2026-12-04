@@ -8,7 +8,7 @@ export type PageId =
   | "strategies"
   | "tasks"
   | "content"
-  | "delivery"
+  | "subscriptions"
   | "notifications"
   | "logs"
   | "external"
@@ -23,18 +23,19 @@ export interface RouteDef {
 }
 
 // 一级页面：日常在做的事（工作区）与排查/接入（诊断）分两组。
+// 菜单标签统一 4 字；页面标题（h1）与之一致或更详细。
 export const ROUTES: RouteDef[] = [
-  { id: "overview", label: "概览", kicker: "overview", group: "workspace" },
-  { id: "projects", label: "项目", kicker: "projects", group: "workspace" },
-  { id: "sources", label: "信源", kicker: "sources", group: "workspace" },
-  { id: "plans", label: "计划", kicker: "plans", group: "workspace" },
-  { id: "strategies", label: "策略", kicker: "strategies", group: "workspace" },
-  { id: "tasks", label: "任务", kicker: "tasks", group: "workspace" },
-  { id: "content", label: "内容", kicker: "content", group: "workspace" },
-  { id: "delivery", label: "内容投递", kicker: "delivery", group: "workspace" },
-  { id: "notifications", label: "通知管理", kicker: "notifications", group: "workspace" },
+  { id: "overview", label: "运行总览", kicker: "overview", group: "workspace" },
+  { id: "projects", label: "项目管理", kicker: "projects", group: "workspace" },
+  { id: "sources", label: "信源管理", kicker: "sources", group: "workspace" },
+  { id: "plans", label: "采集计划", kicker: "plans", group: "workspace" },
+  { id: "strategies", label: "采集策略", kicker: "strategies", group: "workspace" },
+  { id: "tasks", label: "任务中心", kicker: "tasks", group: "workspace" },
+  { id: "content", label: "内容库", kicker: "content", group: "workspace" },
+  { id: "subscriptions", label: "数据订阅", kicker: "subscriptions", group: "workspace" },
+  { id: "notifications", label: "通知中心", kicker: "notifications", group: "workspace" },
   { id: "external", label: "外部调用", kicker: "external", group: "diagnostics" },
-  { id: "logs", label: "日志", kicker: "logs", group: "diagnostics" },
+  { id: "logs", label: "日志审计", kicker: "logs", group: "diagnostics" },
   { id: "tools", label: "调试工具", kicker: "tools", group: "diagnostics" },
   { id: "settings", label: "系统设置", kicker: "settings", group: "diagnostics" },
 ];

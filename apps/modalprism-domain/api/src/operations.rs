@@ -680,6 +680,7 @@ pub async fn recover_interrupted(state: std::sync::Arc<AppState>) {
 
 pub(crate) async fn get_operation(
     State(state): State<Shared>,
+    project: crate::ActiveProject,
     Path(operation_id): Path<String>,
 ) -> Result<Response, ApiError> {
     let stored = state
@@ -687,6 +688,22 @@ pub(crate) async fn get_operation(
         .get_operation(&operation_id)
         .await?
         .ok_or_else(|| ApiError::not_found(&operation_id))?;
+    // 项目隔离：resourceRefs 里的信源引用必须全部归属当前项目才可见，
+    // 与列表的任务过滤同一口径；无信源引用的系统级操作不在此限制。
+    let owned = crate::catalog::owned_source_ids(&state, project.id()).await?;
+    let source_refs = stored.operation["resourceRefs"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|value| value.as_str().map(util::source_slug))
+        .collect::<Vec<String>>();
+    if source_refs
+        .iter()
+        .any(|slug| !owned.contains(slug))
+    {
+        return Err(ApiError::not_found(&operation_id));
+    }
     Ok(util::ok(&stored.operation))
 }
 

@@ -294,6 +294,15 @@ async fn update_project(
         .store
         .update_document(PROJECT_KIND, &project_id, &body, Some(version))
         .await?;
+    crate::observe::append_audit(
+        &state,
+        "project.update",
+        "succeeded",
+        "更新项目",
+        json!({"id": project_id}),
+        None,
+    )
+    .await?;
     Ok(util::ok(&doc.body))
 }
 
@@ -317,6 +326,15 @@ async fn delete_project(
         .store
         .delete_document(PROJECT_KIND, &project_id)
         .await?;
+    crate::observe::append_audit(
+        &state,
+        "project.delete",
+        "succeeded",
+        "删除项目",
+        json!({"id": project_id}),
+        None,
+    )
+    .await?;
     Ok(axum::http::StatusCode::NO_CONTENT.into_response())
 }
 
@@ -405,6 +423,15 @@ async fn bind_resource(
     }
     project_body(&state, &project_id).await?;
     bind(&state, &project_id, &body.kind, &body.id).await?;
+    crate::observe::append_audit(
+        &state,
+        "project.bind",
+        "succeeded",
+        "绑定项目资源",
+        json!({"id": project_id, "kind": body.kind, "resource": body.id}),
+        None,
+    )
+    .await?;
     Ok(axum::http::StatusCode::NO_CONTENT.into_response())
 }
 

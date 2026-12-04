@@ -818,6 +818,7 @@ async fn create_strategy(
 /// 可复用的修改策略逻辑：HTTP `PATCH` 与工具面 `strategy.set` 共用。
 pub(crate) async fn update_strategy_value(
     state: &AppState,
+    project_id: &str,
     strategy_id: &str,
     body: &Value,
 ) -> Result<Value, ApiError> {
@@ -848,6 +849,10 @@ pub(crate) async fn update_strategy_value(
         .find(|entry| entry.slug == strategy_id)
         .ok_or_else(|| ApiError::not_found(format!("采集策略 {strategy_id}")))?;
     let mut doc = entry.doc.as_object().cloned().unwrap_or_default();
+    // 项目归属：跨项目的策略不可见也不可改（与 plan 的项目隔离同构）。
+    if doc.get("project").and_then(Value::as_str) != Some(project_id) {
+        return Err(ApiError::not_found(format!("采集策略 {strategy_id}")));
+    }
     if let Some(trigger) = util::optional_object(map, "trigger")? {
         let mut next = doc
             .get("trigger")
@@ -944,19 +949,25 @@ pub(crate) async fn update_strategy_value(
 
 async fn update_strategy(
     State(state): State<Shared>,
+    project: crate::ActiveProject,
     Path(strategy_id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Response, ApiError> {
-    let strategy = update_strategy_value(&state, &strategy_id, &body).await?;
+    let strategy = update_strategy_value(&state, project.id(), &strategy_id, &body).await?;
     Ok(util::ok(&strategy))
 }
 
 /// 可复用的删除策略逻辑：HTTP `DELETE` 与工具面 `strategy.remove` 共用。
 pub(crate) async fn delete_strategy_value(
     state: &AppState,
+    project_id: &str,
     strategy_id: &str,
 ) -> Result<Value, ApiError> {
-    strategy_row_owned(state, strategy_id)?;
+    let row = strategy_row_owned(state, strategy_id)?;
+    // 项目归属：跨项目的策略不可见也不可删。
+    if row.get("project").and_then(Value::as_str) != Some(project_id) {
+        return Err(ApiError::not_found(format!("采集策略 {strategy_id}")));
+    }
     // 引用护栏：还有计划在引用的策略直接拒删并回显占用方，避免计划静默失去节律。
     let list = config::list(&state.config_dir)?;
     let referring: Vec<String> = list["plans"]
@@ -1002,9 +1013,10 @@ pub(crate) async fn delete_strategy_value(
 
 async fn delete_strategy(
     State(state): State<Shared>,
+    project: crate::ActiveProject,
     Path(strategy_id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let payload = delete_strategy_value(&state, &strategy_id).await?;
+    let payload = delete_strategy_value(&state, project.id(), &strategy_id).await?;
     Ok(util::ok(&payload))
 }
 
@@ -1743,6 +1755,7 @@ fn run_view(row: &strata_client::TaskRow) -> Value {
 
 async fn get_run(
     State(state): State<Shared>,
+    project: crate::ActiveProject,
     Path(run_id): Path<String>,
 ) -> Result<Response, ApiError> {
     let task_id = run_id.trim_start_matches("run_");
@@ -1760,6 +1773,12 @@ async fn get_run(
         .iter()
         .find(|row| row.task_id == task_id)
         .ok_or_else(|| ApiError::not_found(format!("采集运行 {run_id}")))?;
+    // 与 list_runs 同口径：运行从信源派生归属，只读自有信源的运行详情。
+    let source_slug = row.source_id.trim_start_matches("source/").to_string();
+    let owned = crate::catalog::owned_source_ids(&state, project.id()).await?;
+    if !owned.contains(&source_slug) {
+        return Err(ApiError::not_found(format!("采集运行 {run_id}")));
+    }
     let mut view = run_view(row);
     let owner = plan_owner_map(&state).await?;
     attribute_plan(&mut view, &owner);
@@ -1801,15 +1820,20 @@ fn attribute_plan(run: &mut Value, owner: &std::collections::BTreeMap<String, St
 
 async fn create_run(
     State(state): State<Shared>,
+    project: crate::ActiveProject,
     Json(body): Json<Value>,
 ) -> Result<Response, ApiError> {
-    let operation = create_run_value(&state, &body).await?;
+    let operation = create_run_value(&state, project.id(), &body).await?;
     Ok(accepted(&operation))
 }
 
 /// 可复用的手动触发逻辑：HTTP `POST /collection/runs` 与工具面 `plan.run` 共用，
 /// 返回异步操作值（202 信封由调用方包）。
-pub(crate) async fn create_run_value(state: &Shared, body: &Value) -> Result<Value, ApiError> {
+pub(crate) async fn create_run_value(
+    state: &Shared,
+    project_id: &str,
+    body: &Value,
+) -> Result<Value, ApiError> {
     let map = util::object(body)?;
     util::unknown(
         map,
@@ -1830,6 +1854,15 @@ pub(crate) async fn create_run_value(state: &Shared, body: &Value) -> Result<Val
     let source_id = util::source_slug(&util::non_empty(map, "sourceId")?);
     if source_id.is_empty() {
         return Err(ApiError::validation("sourceId", "required", "不能为空"));
+    }
+    // 项目归属：手动触发与计划触发同一约束，只跑归属当前项目的信源。
+    let owned = crate::catalog::source_rows(state)
+        .await?
+        .into_iter()
+        .find(|row| row["id"].as_str() == Some(source_id.as_str()))
+        .ok_or_else(|| ApiError::not_found(format!("信源 {source_id}")))?;
+    if !crate::catalog::source_editable(&owned, project_id) {
+        return Err(ApiError::not_found(format!("信源 {source_id}")));
     }
     let mode = util::text(map, "mode")?;
     if !matches!(mode.as_str(), "normal" | "dryRun" | "singleLocator") {

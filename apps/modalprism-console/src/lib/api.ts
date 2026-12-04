@@ -50,6 +50,9 @@ import type {
   Strategy,
   SystemStatus,
   Task,
+  Subscription,
+  SubscriptionRecord,
+  SubscriptionSchema,
   WizardDoc,
 } from "./types";
 
@@ -408,6 +411,28 @@ export const updateDeliveryEndpoint = (
 ) => call<DeliveryEndpoint>("PATCH", `/delivery/endpoints/${encodeURIComponent(id)}`, input, { etag });
 export const deleteDeliveryEndpoint = (id: string) =>
   call<{ id: string; deleted: boolean }>("DELETE", `/delivery/endpoints/${encodeURIComponent(id)}`);
+// ---------------------------------------------------------------------------
+// 数据订阅
+// ---------------------------------------------------------------------------
+export const listSubscriptions = (params: { limit?: number } = {}) =>
+  call<ListResponse<Subscription>>("GET", `/subscriptions${query(params)}`);
+export const createSubscription = (input: Record<string, unknown>) =>
+  call<Subscription>("POST", "/subscriptions", input);
+export const updateSubscription = (
+  id: string,
+  patch: Record<string, unknown>,
+) => call<Subscription>("PATCH", `/subscriptions/${encodeURIComponent(id)}`, patch);
+export const deleteSubscription = (id: string) =>
+  call<{ id: string; deleted: boolean }>("DELETE", `/subscriptions/${encodeURIComponent(id)}`);
+export const enableSubscription = (id: string) =>
+  call<Subscription>("POST", `/subscriptions/${encodeURIComponent(id)}/enable`);
+export const disableSubscription = (id: string) =>
+  call<Subscription>("POST", `/subscriptions/${encodeURIComponent(id)}/disable`);
+export const inferSubscriptionSchema = (sample: unknown, name?: string) =>
+  call<{ schema: SubscriptionSchema }>("POST", `/subscriptions/inferSchema`, { sample, name });
+export const listSubscriptionRecords = (params: { limit?: number; contentId?: string } = {}) =>
+  call<ListResponse<SubscriptionRecord>>("GET", `/subscriptions/records${query(params)}`);
+
 export const listDeliveryRules = (params: { limit?: number; type?: string } = {}) =>
   call<ListResponse<DeliveryRule>>("GET", `/delivery/rules${query(params)}`);
 export const createDeliveryRule = (input: {

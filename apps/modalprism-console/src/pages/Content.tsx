@@ -18,6 +18,7 @@ import {
   listSnapshots,
   listSources,
   listSourceTypes,
+  listSubscriptionRecords,
   patchContent,
   processContent,
   replaySnapshot,
@@ -27,7 +28,7 @@ import { facetKindLabel } from "../lib/facets";
 import { contentKindLabel, relative, stamp } from "../lib/format";
 import { ProjectScopeBadge } from "../lib/project";
 import { navigate } from "../lib/router";
-import type { ContentDetail, SubjectInstance, Snapshot, SourceTypeRecord } from "../lib/types";
+import type { ContentDetail, SubjectInstance, Snapshot, SourceTypeRecord, SubscriptionRecord } from "../lib/types";
 
 // 类型→来源两级筛选：按 sourceId 派生信源类型（不落库）。
 function sourceKey(id: string): string {
@@ -438,7 +439,8 @@ function ContentDrawer({ id, onClose, onChanged }: { id: string; onClose: () => 
   const [lineage, setLineage] = useState<{ nodes: Record<string, unknown>[]; edges: Record<string, unknown>[] } | null>(null);
   const [relations, setRelations] = useState<Record<string, unknown>[]>([]);
   const [error, setError] = useState<unknown>(null);
-  const [tab, setTab] = useState<"body" | "versions" | "lineage" | "relations">("body");
+  const [tab, setTab] = useState<"body" | "versions" | "lineage" | "relations" | "outputs">("body");
+  const [subRecords, setSubRecords] = useState<SubscriptionRecord[]>([]);
   const [tags, setTags] = useState("");
   const [title, setTitle] = useState("");
   const [saving, setSaving] = useState(false);
@@ -453,15 +455,17 @@ function ContentDrawer({ id, onClose, onChanged }: { id: string; onClose: () => 
         setEtag(meta.etag ?? meta.data.etag);
         setTags(meta.data.tags.join(", "));
         setTitle(meta.data.title);
-        const [versionPage, graph, relationPage] = await Promise.allSettled([
+        const [versionPage, graph, relationPage, subRecordPage] = await Promise.allSettled([
           listContentVersions(id, { limit: 100 }),
           contentLineage(id),
           contentRelations(id),
+          listSubscriptionRecords({ limit: 20, contentId: id }),
         ]);
         if (!alive) return;
         if (versionPage.status === "fulfilled") setVersions(versionPage.value.items);
         if (graph.status === "fulfilled") setLineage(graph.value);
         if (relationPage.status === "fulfilled") setRelations(relationPage.value.items);
+        if (subRecordPage.status === "fulfilled") setSubRecords(subRecordPage.value.items);
       } catch (problem) {
         if (alive) setError(problem);
       }
@@ -529,6 +533,7 @@ function ContentDrawer({ id, onClose, onChanged }: { id: string; onClose: () => 
             items={[
               { id: "body", label: "正文" },
               { id: "versions", label: "版本", count: versions.length },
+              { id: "outputs", label: "订阅产出", count: subRecords.length },
               { id: "lineage", label: "关联" },
               { id: "relations", label: "关系", count: relations.length },
             ]}
@@ -578,6 +583,43 @@ function ContentDrawer({ id, onClose, onChanged }: { id: string; onClose: () => 
                 </div>
               ))}
             </div>
+          ) : null}
+          {tab === "outputs" ? (
+            subRecords.length === 0 ? (
+              <Empty title="暂无订阅产出" text="该内容尚未被任何数据订阅抽取过。" />
+            ) : (
+              <div className="stack" style={{ gap: 12 }}>
+                {subRecords.map((record) => (
+                  <div key={record.id} className="card">
+                    <div className="card-body">
+                      <div className="stack-1">
+                        <strong>{record.subscriptionName ?? record.subscriptionId}</strong>
+                        <span className="list-meta">
+                          <StatusBadge status={record.status} />
+                          <span>{stamp(record.createdAt)}</span>
+                        </span>
+                      </div>
+                      {record.results.map((result) => (
+                        <div key={result.contentId} className="stack-1">
+                          {(result.records ?? []).map((extracted, index) => (
+                            <div key={index} className="stack-1">
+                              <span className="badge">{extracted.schema}</span>
+                              <StatusBadge status={extracted.status} />
+                              <pre className="mono" style={{ whiteSpace: "pre-wrap" }}>
+                                {JSON.stringify(extracted.data, null, 2)}
+                              </pre>
+                              {(extracted.errors ?? []).length > 0 ? (
+                                <div className="muted">{extracted.errors.join("；")}</div>
+                              ) : null}
+                            </div>
+                          ))}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )
           ) : null}
           {tab === "lineage" ? (
             <div className="stack" style={{ gap: 12 }}>

@@ -60,6 +60,7 @@ export function NotificationsPage() {
   const [error, setError] = useState<unknown>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
+  const [detail, setDetail] = useState<NotificationEntry | null>(null);
   const { sort, toggle } = useSort({ key: "createdAt", direction: "desc" });
 
   const load = useCallback(async () => {
@@ -239,6 +240,13 @@ export function NotificationsPage() {
                         标为已读
                       </button>
                     )}
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => setDetail(entry)}
+                    >
+                      详情
+                    </button>
                   </div>
                 ))}
               </div>
@@ -388,6 +396,53 @@ export function NotificationsPage() {
             )}
           </Card>
         </>
+      ) : null}
+
+      {detail ? (
+        <Modal
+          title="通知详情"
+          onClose={() => setDetail(null)}
+          footer={
+            <button type="button" className="btn btn-primary" onClick={() => setDetail(null)}>
+              关闭
+            </button>
+          }
+        >
+          <div className="stack" style={{ gap: 12 }}>
+            <Field label="标题">
+              <div>{detail.title}</div>
+            </Field>
+            <Field label="正文">
+              <div>{detail.message}</div>
+            </Field>
+            <Field label="事件">
+              <div>{detail.event ? eventLabel(detail.event) : "—"}</div>
+            </Field>
+            <Field label="级别">
+              <StatusBadge status={detail.level === "warn" ? "failed" : "succeeded"} />
+            </Field>
+            <Field label="分类">
+              <div>{categories.find((item) => item.id === detail.category)?.label ?? detail.category}</div>
+            </Field>
+            <Field label="时间">
+              <div>{stamp(detail.createdAt)}</div>
+            </Field>
+            {detail.link ? (
+              <Field label="相关页面">
+                <a
+                  href="#"
+                  onClick={(event) => {
+                    event.preventDefault();
+                    navigate(detail.link!);
+                    setDetail(null);
+                  }}
+                >
+                  {detail.link}
+                </a>
+              </Field>
+            ) : null}
+          </div>
+        </Modal>
       ) : null}
 
       {settingsOpen && settings ? (

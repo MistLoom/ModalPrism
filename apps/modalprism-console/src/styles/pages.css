@@ -1750,3 +1750,159 @@
     max-height: none;
   }
 }
+
+/* ------------------------------------------------------------------ */
+/* 数据订阅：结构树编辑器（左树右详情）                                   */
+/* ------------------------------------------------------------------ */
+.schema-editor {
+  display: flex;
+  gap: 12px;
+  align-items: stretch;
+}
+
+/* 两个面板同构：面板头（固定）+ 滚动体（弹性）。面板本身不承载内边距，
+   由头部与行元素统一提供，避免双层边距。 */
+.schema-tree,
+.schema-detail {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  max-height: 340px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  box-shadow: var(--shadow-sm);
+}
+
+.schema-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.schema-panel-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.schema-crumb {
+  font-size: 11.5px;
+  color: var(--ink-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.schema-tree-scroll {
+  flex: 1;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px 8px;
+}
+
+/* 层级：单一缩进度量（外距缩进 + 内距到连线的间距），不再双重叠加 */
+.schema-tree-level {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-left: 12px;
+  padding-left: 8px;
+  border-left: 1px solid var(--line-soft);
+}
+
+.schema-node {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 3px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.15s cubic-bezier(0.2, 0, 0, 1);
+}
+
+.schema-node:hover {
+  background: var(--muted-soft);
+}
+
+.schema-node.is-selected {
+  background: var(--accent-soft);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.schema-node .mono {
+  font-weight: 600;
+}
+
+.schema-node.is-selected .mono {
+  color: var(--accent-strong);
+}
+
+.schema-node .badge {
+  font-size: 11px;
+}
+
+/* 详情：属性检查器。统一行网格 —— 标签列定宽、每行同边距、行间以细线分隔，
+   不再混用 Field 堆叠与自由 row 的三种节奏。 */
+.schema-detail-scroll {
+  flex: 1;
+  overflow: auto;
+}
+
+.schema-row {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr);
+  gap: 10px;
+  align-items: center;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.schema-row:last-child {
+  border-bottom: 0;
+}
+
+.schema-row-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.schema-chips {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.schema-chips label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.schema-detail-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 16px;
+}
+
+.schema-actions {
+  display: flex;
+  gap: 8px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--line-soft);
+}

@@ -215,6 +215,7 @@ fn check_plan(
 }
 
 /// 策略的目标校验：targets 必须都存在且是信源。
+/// 裸 slug 与 source/ 前缀两种写法都接受：控制台来源多样（信源清单回裸 slug）。
 fn check_strategy_targets(
     id: &str,
     strategy: &Value,
@@ -222,7 +223,13 @@ fn check_strategy_targets(
     diags: &mut Vec<Diagnostic>,
 ) {
     for target in string_array(strategy.get("targets")) {
-        match modules.get(&target) {
+        let bare = target.trim_start_matches("source/");
+        let prefixed = format!("source/{bare}");
+        let found = modules
+            .get(target.as_str())
+            .or_else(|| modules.get(&prefixed))
+            .or_else(|| modules.get(bare));
+        match found {
             Some(source) if source.get("kind").and_then(Value::as_str) == Some("source") => {}
             Some(_) => diags.push(of(id, format!("策略 target 不是信源: {target}"))),
             None => diags.push(of(id, format!("策略引用不存在的信源: {target}"))),

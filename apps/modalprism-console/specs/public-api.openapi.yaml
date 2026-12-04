@@ -480,3 +480,30 @@ paths:
   /tools/{verb}:
     post:
       summary: 执行一个工具动词，参数随动词而定
+  /subscriptions:
+    get:
+      summary: 数据订阅列表
+    post:
+      summary: 新建数据订阅
+  /subscriptions/inferSchema:
+    post:
+      summary: 从 JSON 样本推断数据结构
+  /subscriptions/records:
+    get:
+      summary: 订阅处理记录
+  /subscriptions/stats:
+    get:
+      summary: 订阅监控统计
+  /subscriptions/{subscriptionId}:
+    get:
+      summary: 订阅详情
+    patch:
+      summary: 修改订阅（需含完整字段）
+    delete:
+      summary: 删除订阅
+  /subscriptions/{subscriptionId}/enable:
+    post:
+      summary: 启用订阅
+  /subscriptions/{subscriptionId}/disable:
+    post:
+      summary: 停用订阅

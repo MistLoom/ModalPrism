@@ -224,6 +224,15 @@ async fn create_endpoint(
         .store
         .insert_document(ENDPOINT_KIND, &id, &doc)
         .await?;
+    crate::observe::append_audit(
+        &state,
+        "delivery.endpoint.create",
+        "succeeded",
+        "新建投递端点",
+        json!({"id": id}),
+        None,
+    )
+    .await?;
     Ok(util::created(&doc))
 }
 
@@ -254,6 +263,15 @@ async fn update_endpoint(
         .store
         .update_document(ENDPOINT_KIND, &endpoint_id, &next, Some(doc.version))
         .await?;
+    crate::observe::append_audit(
+        &state,
+        "delivery.endpoint.update",
+        "succeeded",
+        "更新投递端点",
+        json!({"id": endpoint_id}),
+        None,
+    )
+    .await?;
     Ok(util::ok(&with_etag(
         next,
         ENDPOINT_KIND,
@@ -270,6 +288,15 @@ async fn delete_endpoint(
         .store
         .delete_document(ENDPOINT_KIND, &endpoint_id)
         .await?;
+    crate::observe::append_audit(
+        &state,
+        "delivery.endpoint.delete",
+        "succeeded",
+        "删除投递端点",
+        json!({"id": endpoint_id}),
+        None,
+    )
+    .await?;
     Ok(util::ok(&json!({"id": endpoint_id, "deleted": true})))
 }
 
@@ -296,7 +323,7 @@ fn parse_targets(value: Option<&Value>) -> Result<Vec<Value>, ApiError> {
 
 /// 内容与任务里的 `sourceId` 带 `source/` 前缀，而信源目录与计划目标用 slug
 /// 两种写法都带上，避免前缀差异导致规则匹配不到新内容
-fn source_forms(id: &str) -> Vec<String> {
+pub(crate) fn source_forms(id: &str) -> Vec<String> {
     let bare = id.trim().trim_start_matches("source/");
     if bare.is_empty() {
         return Vec::new();
@@ -512,6 +539,15 @@ async fn create_rule(
     doc["createdAt"] = Value::String(now());
     doc["updatedAt"] = Value::String(now());
     state.store.insert_document(RULE_KIND, &id, &doc).await?;
+    crate::observe::append_audit(
+        &state,
+        "delivery.rule.create",
+        "succeeded",
+        "新建自动投递规则",
+        json!({"id": id}),
+        None,
+    )
+    .await?;
     Ok(util::created(&rule_view(&state, &doc, 1, &id).await))
 }
 
@@ -570,6 +606,15 @@ async fn update_rule(
         .store
         .update_document(RULE_KIND, &rule_id, &next, Some(doc.version))
         .await?;
+    crate::observe::append_audit(
+        &state,
+        "delivery.rule.update",
+        "succeeded",
+        "更新自动投递规则",
+        json!({"id": rule_id}),
+        None,
+    )
+    .await?;
     Ok(util::ok(
         &rule_view(&state, &next, doc.version + 1, &rule_id).await,
     ))
@@ -589,6 +634,15 @@ async fn delete_rule(
         return Err(ApiError::not_found(format!("自动投递规则 {rule_id}")));
     }
     state.store.delete_document(RULE_KIND, &rule_id).await?;
+    crate::observe::append_audit(
+        &state,
+        "delivery.rule.delete",
+        "succeeded",
+        "删除自动投递规则",
+        json!({"id": rule_id}),
+        None,
+    )
+    .await?;
     Ok(util::ok(&json!({"id": rule_id, "deleted": true})))
 }
 
@@ -1271,7 +1325,7 @@ pub async fn auto_round(state: &AppState) -> Result<usize, ApiError> {
     Ok(sent)
 }
 
-async fn new_content_ids(
+pub(crate) async fn new_content_ids(
     state: &AppState,
     sources: &[String],
     since: &str,

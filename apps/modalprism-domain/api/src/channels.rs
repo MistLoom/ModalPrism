@@ -361,7 +361,7 @@ fn is_masked(url: &str) -> bool {
 }
 
 /// 渠道列表与详情只回传主机，路径与查询参数中的密钥不离开服务端。
-fn mask_channel(body: &mut Value) {
+pub(crate) fn mask_channel(body: &mut Value) {
     let Some(url) = body["settings"]["url"].as_str() else {
         return;
     };

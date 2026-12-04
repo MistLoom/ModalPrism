@@ -455,7 +455,7 @@ pub(crate) async fn variant_counts(
     Ok(items)
 }
 
-async fn source_names(state: &AppState) -> Result<BTreeMap<String, String>, ApiError> {
+pub(crate) async fn source_names(state: &AppState) -> Result<BTreeMap<String, String>, ApiError> {
     let mut names = BTreeMap::new();
     for entry in config::entries(&state.config_dir, "source")? {
         let name = entry
@@ -1309,6 +1309,17 @@ pub(crate) async fn delivery_snapshot_with(
     names: &BTreeMap<String, String>,
 ) -> Result<Value, ApiError> {
     snapshot_core(state, content_id, project_id, names, false, 8000).await
+}
+
+/// 同 `delivery_snapshot_with`，但正文不截断：AI 抽取（人物/结论等）的输入
+/// 必须基于完整原文，截断会丢长文尾部信息。仅用于加工输入，不用于送达包。
+pub(crate) async fn delivery_snapshot_full(
+    state: &AppState,
+    content_id: &str,
+    project_id: &str,
+    names: &BTreeMap<String, String>,
+) -> Result<Value, ApiError> {
+    snapshot_core(state, content_id, project_id, names, false, usize::MAX).await
 }
 
 /// 同 `delivery_snapshot_with`，但行读取不要求具名结构面。

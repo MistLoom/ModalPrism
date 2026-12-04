@@ -232,6 +232,15 @@ async fn update_settings(
                 .await?;
         }
     }
+    crate::observe::append_audit(
+        &state,
+        "notifications.settings.update",
+        "succeeded",
+        "更新通知中心设置",
+        json!({}),
+        None,
+    )
+    .await?;
     Ok(util::ok(&next))
 }
 
@@ -473,6 +482,8 @@ fn channel_fields(map: &Map<String, Value>) -> Result<Value, ApiError> {
 }
 
 fn channel_view(mut body: Value, id: &str, version: i64) -> Value {
+    // 与外部渠道（channels.rs）同一脱敏口径：Webhook URL 中的密钥不回显。
+    crate::channels::mask_channel(&mut body);
     if let Some(map) = body.as_object_mut() {
         map.insert(
             "etag".into(),
@@ -564,6 +575,15 @@ async fn update_channel(
         .store
         .update_document(PUSH_KIND, &channel_id, &next, Some(doc.version))
         .await?;
+    crate::observe::append_audit(
+        &state,
+        "notifications.channel.update",
+        "succeeded",
+        "更新推送渠道",
+        json!({"id": channel_id}),
+        None,
+    )
+    .await?;
     Ok(util::ok(&channel_view(next, &channel_id, doc.version + 1)))
 }
 
@@ -572,6 +592,15 @@ async fn delete_channel(
     Path(channel_id): Path<String>,
 ) -> Result<Response, ApiError> {
     state.store.delete_document(PUSH_KIND, &channel_id).await?;
+    crate::observe::append_audit(
+        &state,
+        "notifications.channel.delete",
+        "succeeded",
+        "删除推送渠道",
+        json!({"id": channel_id}),
+        None,
+    )
+    .await?;
     Ok(util::ok(&json!({"id": channel_id, "deleted": true})))
 }
 

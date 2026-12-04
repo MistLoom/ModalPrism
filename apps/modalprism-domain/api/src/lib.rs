@@ -32,6 +32,7 @@ pub mod search;
 mod settings;
 mod source_groups;
 mod store;
+mod subscriptions;
 mod surface;
 mod system;
 pub mod tools;
@@ -187,6 +188,11 @@ impl AppState {
         tokio::spawn(async move {
             crate::delivery::spawn_auto_sweeper(sweeper).await;
         });
+        // 数据订阅处理轮询：识别-抽取-校验-格式化-投递，独立于采集主链路。
+        let subscriptions = Arc::clone(&state);
+        tokio::spawn(async move {
+            crate::subscriptions::spawn_subscription_sweeper(subscriptions).await;
+        });
         Ok(state)
     }
 
@@ -272,6 +278,7 @@ pub fn router(state: Shared) -> Router {
         .merge(tools::routes())
         .merge(preconditions::routes())
         .merge(settings::routes())
+        .merge(subscriptions::routes())
         .merge(operations::routes())
         .merge(observe::routes())
         .merge(maintenance::routes())

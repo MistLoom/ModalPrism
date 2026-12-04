@@ -145,7 +145,7 @@ pub async fn call(
             if let Some(plan_id) = util::optional_text(map, "planId")?.filter(|id| !id.is_empty()) {
                 return crate::collection::plan_run_value(state, &project_id, plan_id.trim()).await;
             }
-            crate::collection::create_run_value(state, &args).await
+            crate::collection::create_run_value(state, &project_id, &args).await
         }
         "strategy.ls" => crate::collection::strategy_rows(app).map(|rows| json!(rows)),
         "strategy.get" => {
@@ -162,12 +162,12 @@ pub async fn call(
             if let Some(object) = body.as_object_mut() {
                 object.remove("strategyId");
             }
-            crate::collection::update_strategy_value(app, &strategy_id, &body).await
+            crate::collection::update_strategy_value(app, &project_id, &strategy_id, &body).await
         }
         "strategy.remove" => {
             let map = util::object(&args)?;
             let strategy_id = util::text(map, "strategyId")?.trim().to_string();
-            crate::collection::delete_strategy_value(app, &strategy_id).await
+            crate::collection::delete_strategy_value(app, &project_id, &strategy_id).await
         }
         other => Err(ApiError::validation(
             "verb",

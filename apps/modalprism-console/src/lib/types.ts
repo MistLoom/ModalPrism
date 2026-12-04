@@ -638,6 +638,66 @@ export interface DeliveryRecord {
   updatedAt?: string;
 }
 
+export interface SubscriptionSchemaField {
+  name: string;
+  description: string;
+  required: boolean;
+  types: string[];
+  enum?: string[];
+  items?: { types: string[]; properties?: SubscriptionSchemaField[] };
+  properties?: SubscriptionSchemaField[];
+}
+
+export interface SubscriptionSchema {
+  name: string;
+  description: string;
+  fields: SubscriptionSchemaField[];
+}
+
+export interface Subscription {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  project: string;
+  target: { kind: "strategy" | "plan" | "sources"; ids: string[] };
+  schemas: SubscriptionSchema[];
+  pipeline?: { extract?: { modelId?: string } };
+  delivery: {
+    format: string;
+    channels: { kind: string; url?: string; tokenRef?: string; path?: string; command?: string[] }[];
+  };
+  lastRunAt?: string;
+  lastRecordId?: string;
+  lastStatus?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface SubscriptionRecordResult {
+  contentId: string;
+  status: string;
+  detail?: string;
+  records?: {
+    schema: string;
+    status: string;
+    data: Record<string, unknown>;
+    errors: string[];
+  }[];
+  delivery?: { channel: string; status: string; detail: string; latencyMs: number }[];
+}
+
+export interface SubscriptionRecord {
+  id: string;
+  subscriptionId: string;
+  subscriptionName: string;
+  status: string;
+  processed: number;
+  succeeded: number;
+  results: SubscriptionRecordResult[];
+  createdAt: string;
+}
+
 export interface DeliveryRule {
   id: string;
   name: string;

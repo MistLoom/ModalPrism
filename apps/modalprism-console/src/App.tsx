@@ -22,7 +22,7 @@ import { loadDictionary } from "./lib/dictionary";
 import { ProjectProvider, useCurrentProject } from "./lib/project";
 import { navigate, pageLabel, ROUTES, useRoute, type PageId } from "./lib/router";
 import { ContentPage } from "./pages/Content";
-import { DeliveryPage } from "./pages/Delivery";
+import { SubscriptionsPage } from "./pages/Subscriptions";
 import { ExternalPage } from "./pages/External";
 import { LogsPage } from "./pages/Logs";
 import { NotificationsPage, useDesktopNotifications } from "./pages/Notifications";
@@ -43,7 +43,7 @@ const NAV_ICONS: Record<PageId, React.ReactNode> = {
   strategies: <IconTasks />,
   tasks: <IconTasks />,
   content: <IconContent />,
-  delivery: <IconDelivery />,
+  subscriptions: <IconDelivery />,
   notifications: <IconBell />,
   external: <IconPlug />,
   logs: <IconLogs />,
@@ -358,8 +358,8 @@ function Page({ page, online }: { page: PageId; online: boolean | null }) {
       return <TasksPage />;
     case "content":
       return <ContentPage />;
-    case "delivery":
-      return <DeliveryPage />;
+    case "subscriptions":
+      return <SubscriptionsPage />;
     case "notifications":
       return <NotificationsPage />;
     case "external":
@@ -383,8 +383,7 @@ function Palette({ onClose }: { onClose: () => void }) {
       ...ROUTES.map((route) => ({ label: `打开${route.label}`, hint: route.kicker, action: () => navigate(route.id) })),
       { label: "查看失败任务", hint: "过滤任务", action: () => navigate("tasks?status=failed") },
       { label: "打开内容库", hint: "检索与删除", action: () => navigate("content") },
-      { label: "手动投递内容", hint: "选择目标并提交", action: () => navigate("delivery") },
-      { label: "查看投递记录", hint: "内容投递", action: () => navigate("delivery?tab=records") },
+      { label: "查看订阅记录", hint: "数据订阅", action: () => navigate("subscriptions?tab=records") },
       { label: "查看通知记录", hint: "通知管理", action: () => navigate("notifications?tab=records") },
       { label: "查看最近错误日志", hint: "过滤日志", action: () => navigate("logs?level=error") },
       { label: "打开系统设置", hint: "设置", action: () => navigate("settings") },

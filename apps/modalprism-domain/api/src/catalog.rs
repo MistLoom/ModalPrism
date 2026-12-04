@@ -380,6 +380,7 @@ async fn list_sources(
 
 async fn get_source(
     State(state): State<Shared>,
+    project: crate::ActiveProject,
     AxPath(source_id): AxPath<String>,
 ) -> Result<Response, ApiError> {
     let rows = source_rows(&state).await?;
@@ -387,6 +388,10 @@ async fn get_source(
         .into_iter()
         .find(|row| row["id"] == source_id)
         .ok_or_else(|| ApiError::not_found(format!("信源 {source_id}")))?;
+    // 与列表同口径：共享信源放开读，非共享且不属于当前项目的一律不可见。
+    if !source_visible(&row, project.id()) {
+        return Err(ApiError::not_found(format!("信源 {source_id}")));
+    }
     let mut response = util::ok(&row);
     if let Ok(value) = row["etag"].as_str().unwrap_or("").parse() {
         response
